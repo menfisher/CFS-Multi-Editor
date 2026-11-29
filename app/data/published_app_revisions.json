@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.262",
+      "version": "1.263",
+      "date_display": "11/29/2026",
+      "description": "Drive no longer deletes contacts that CFS already has under new IDs (the Bible/Scarborough loop). Phone syncs no longer drop Drive cards they never had. Unchanged photos are not re-uploaded; adding a child no longer blanks a photo. Mobile editors can open contacts while Google sign-in finishes."
+    },
+    {
       "date_display": "11/26/2026",
+      "version": "1.262",
       "description": "Fix automatically shows live Drive progress (contact names and counts) while the roster fix runs. Recovers cleanly if the app reloads mid-fix."
     },
     {
