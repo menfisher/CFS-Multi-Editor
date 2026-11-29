@@ -109,6 +109,8 @@ CONTACT_PHOTO_STATIC_PREFIX = "/static/uploads/contact_photos/"
 _CONTACT_ONLY_SHARED_DRIVE_STORAGE_CACHE: dict[str, dict] = {}
 _SHARED_DRIVE_STORAGE_CACHE: dict[str, dict] = {}
 _CONTACTS_MANIFEST_CACHE: dict[str, tuple[float, dict]] = {}
+_CONTACT_GROUPS_CACHE: dict[str, tuple[float, dict]] = {}
+_CONTACT_GROUPS_CACHE_TTL_SECONDS = 60.0
 
 
 def get_contact_photo_storage_dir() -> Path:
@@ -2247,13 +2249,29 @@ def _this_copy_holds_editor_lock() -> bool:
     return _has_active_local_editor_session(account, state)
 
 
-def _keep_drive_ids_not_in_local_for_incremental_export() -> bool:
-    """Pending copies must not drop Drive IDs they never had.
+def _signin_sync_blocks_editing(state: dict) -> bool:
+    """Whether shared Drive sign-in work should keep NO-EDIT set.
 
-    The Editor copy — desktop or Mobile — is CFS, so it may overwrite Drive,
-    including deletes.
+    Mobile runs People download and Drive helpers in the background so an
+    Editor can open a card while sign-in finishes. Desktop still waits for the
+    Drive contact import that must finish before local edits are safe.
     """
-    return not _this_copy_holds_editor_lock()
+    if _clean(state.get("signin_sync_error")):
+        return True
+    if not bool(state.get("signin_sync_in_progress") or 0):
+        return False
+    return not _is_mobile_data_root()
+
+
+def _keep_drive_ids_not_in_local_for_incremental_export() -> bool:
+    """Incremental patch must not treat unseen Drive IDs as deletes.
+
+    Pending copies never had the whole book. An Editor phone also often has an
+    incomplete copy (People import, skipped Drive pull). Only a full Editor
+    export of the local book should drop leftover Drive IDs. Stale Drive rows
+    for people this copy already has under a new ID are dropped separately.
+    """
+    return True
 
 
 def is_editing_allowed() -> bool:
@@ -2268,7 +2286,7 @@ def is_editing_allowed() -> bool:
     access_role = normalize_access_role(state.get("access_role"))
     if _is_bootstrap_blocking_state(state):
         return False
-    if bool(state.get("signin_sync_in_progress") or 0) or _clean(state.get("signin_sync_error")):
+    if _signin_sync_blocks_editing(state):
         return False
     if not bool(state.get("multi_editor_enabled") or state.get("multi_editor_account_locked")):
         return True
@@ -2325,7 +2343,7 @@ def get_edit_block_notice_key() -> str:
     state = (get_google_sync_summary().get("state") or {})
     if _is_bootstrap_blocking_state(state):
         return _bootstrap_notice_key(state)
-    if bool(state.get("signin_sync_in_progress") or 0):
+    if _signin_sync_blocks_editing(state):
         return "signin_sync_blocked"
     if _clean(state.get("signin_sync_error")):
         return "signin_sync_failed_blocked"
@@ -4202,13 +4220,17 @@ def _drive_update_media_content(
 
 
 def _drive_update_json_file_content(access_token: str, file_id: str, payload: dict) -> dict:
-    return _drive_update_media_content(
+    result = _drive_update_media_content(
         access_token,
         file_id,
-        content=json.dumps(payload, indent=2).encode("utf-8"),
+        content=json.dumps(payload, separators=(",", ":")).encode("utf-8"),
         mime_type="application/json",
         timeout=DRIVE_JSON_UPLOAD_TIMEOUT_SECONDS,
     )
+    cache_key = _clean(file_id)
+    if cache_key in _CONTACTS_MANIFEST_CACHE and isinstance(payload, dict):
+        _CONTACTS_MANIFEST_CACHE[cache_key] = (time.monotonic(), dict(payload))
+    return result
 
 
 def _drive_update_file_content(access_token: str, file_id: str, *, content: bytes, mime_type: str) -> dict:
@@ -4579,37 +4601,7 @@ def _ensure_editor_lock_drive_storage(access_token: str | None = None) -> dict:
 
 
 def _ensure_shared_book_layouts_drive_storage(access_token: str | None = None) -> dict:
-    token = access_token or _get_valid_access_token()[0]
-    storage = ensure_google_drive_root_storage(access_token=access_token)
-    shared_folder = _drive_find_child(
-        token,
-        parent_id=storage["root_folder_id"],
-        name=GOOGLE_DRIVE_SHARED_FOLDER_NAME,
-        mime_type="application/vnd.google-apps.folder",
-    )
-    if shared_folder is None:
-        shared_folder = _drive_create_folder(
-            token,
-            name=GOOGLE_DRIVE_SHARED_FOLDER_NAME,
-            parent_id=storage["root_folder_id"],
-        )
-    shared_folder_id = _clean(shared_folder.get("id"))
-    shared_children = _drive_children_by_name(token, parent_id=shared_folder_id)
-
-    def ensure_file(name: str) -> str:
-        file_item = shared_children.get(name)
-        if file_item is None or _clean(file_item.get("mimeType")) != "application/json":
-            file_item = _drive_create_json_file(token, name=name, parent_id=shared_folder_id)
-            _drive_update_json_file_content(token, _clean(file_item.get("id")), {})
-            shared_children[name] = file_item
-        return _clean(file_item.get("id"))
-
-    return {
-        **storage,
-        "shared_folder_id": shared_folder_id,
-        "book_layouts_current_file_id": ensure_file(GOOGLE_DRIVE_BOOK_LAYOUTS_CURRENT_FILE_NAME),
-        "shared_sync_state_file_id": ensure_file(GOOGLE_DRIVE_SHARED_SYNC_STATE_FILE_NAME),
-    }
+    return _ensure_shared_drive_storage(access_token)
 
 
 def _iso_now() -> str:
@@ -5136,8 +5128,8 @@ def _replace_shared_contacts_manifest_from_local(
     """Write local CFS contacts into the Drive list.
 
     Full Editor export drops leftover Drive IDs so deletes propagate. Incremental
-    pending-edit exports keep Drive IDs this copy does not have unless this copy
-    holds the Editor lock.
+    exports keep Drive IDs this copy does not have, except stale rows for people
+    already in CFS under a different ID.
     """
     payload = _shared_contacts_manifest_payload(conn)
     existing_by_id = {
@@ -5175,12 +5167,78 @@ def _replace_shared_contacts_manifest_from_local(
                 merged["content_digest"] = old_digest
         replaced_contacts.append(merged)
     if keep_drive_ids_not_in_local:
-        local_ids = {int(item.get("id") or 0) for item in replaced_contacts}
+        local_ids = {int(item.get("id") or 0) for item in replaced_contacts if int(item.get("id") or 0) > 0}
+        local_names = {
+            _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
+            for item in replaced_contacts
+        }
+        local_names.discard(("", ""))
         for contact_id, old in existing_by_id.items():
-            if contact_id > 0 and contact_id not in local_ids:
-                replaced_contacts.append(old)
+            if contact_id <= 0 or contact_id in local_ids:
+                continue
+            extra_name = _contact_name_identity_key(old.get("given_name"), old.get("family_name"))
+            if extra_name in local_names:
+                # Same person already in CFS under a newer ID. Do not keep the stale Drive row.
+                continue
+            replaced_contacts.append(old)
         replaced_contacts.sort(key=lambda item: int(item.get("id") or 0))
     payload["contacts"] = replaced_contacts
+    return payload
+
+
+def _patch_uploaded_contacts_into_existing_manifest(
+    conn,
+    existing_manifest: dict,
+    uploaded_contact_ids: list[int],
+    *,
+    drop_drive_ids_not_in_local: bool = False,
+) -> dict:
+    """Update only uploaded Drive list entries. Do not rebuild the whole book from local CFS."""
+    payload = dict(existing_manifest) if isinstance(existing_manifest, dict) else {}
+    by_id: dict[int, dict] = {}
+    for item in _shared_contact_manifest_entries(payload):
+        contact_id = int(item.get("id") or 0)
+        if contact_id > 0:
+            by_id[contact_id] = dict(item)
+    for raw_id in uploaded_contact_ids:
+        contact_id = int(raw_id or 0)
+        if contact_id <= 0:
+            continue
+        row = conn.execute(
+            """
+            SELECT id, shared_drive_revision, status, family_name, given_name
+            FROM contacts
+            WHERE id = ?
+            """,
+            (contact_id,),
+        ).fetchone()
+        if row:
+            by_id[contact_id] = _manifest_contact_entry_from_row(
+                row, conn=conn, include_content_digest=True
+            )
+    local_rows = conn.execute("SELECT id, given_name, family_name FROM contacts").fetchall()
+    local_ids = {int(row["id"]) for row in local_rows if int(row["id"] or 0) > 0}
+    local_names = {
+        _contact_name_identity_key(row["given_name"], row["family_name"])
+        for row in local_rows
+    }
+    local_names.discard(("", ""))
+    if drop_drive_ids_not_in_local:
+        by_id = {contact_id: item for contact_id, item in by_id.items() if contact_id in local_ids}
+    else:
+        kept: dict[int, dict] = {}
+        for contact_id, item in by_id.items():
+            if contact_id in local_ids:
+                kept[contact_id] = item
+                continue
+            extra_name = _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
+            if extra_name in local_names:
+                continue
+            kept[contact_id] = item
+        by_id = kept
+    payload["format"] = "contactsfreeshare.shared_contacts.v2"
+    payload["exported_at"] = _iso_now()
+    payload["contacts"] = [by_id[contact_id] for contact_id in sorted(by_id)]
     return payload
 
 
@@ -5822,7 +5880,7 @@ def _sync_pending_contact_photos_to_google_drive(access_token: str, contact_phot
             drive_file_id = _clean(contact.get("photo_drive_file_id"))
             local_path = _contact_photo_local_path(photo_path)
 
-            if not photo_path or local_path is None or not local_path.is_file():
+            if not photo_path:
                 if drive_file_id:
                     _drive_delete_file_if_exists(access_token, drive_file_id)
                 conn.execute(
@@ -5835,6 +5893,9 @@ def _sync_pending_contact_photos_to_google_drive(access_token: str, contact_phot
                     """,
                     (contact_id,),
                 )
+                continue
+            if local_path is None or not local_path.is_file():
+                # Keep the Drive original until this copy has the bytes again.
                 continue
 
             filename = _contact_photo_drive_filename(contact_id, photo_path)
@@ -6768,6 +6829,49 @@ def _drive_manifest_has_foreign_id_space(local_ids, remote_ids) -> bool:
     return not (local & remote)
 
 
+def _drive_renumbered_id_delta(
+    local_name_by_id: dict[int, tuple[str, str]],
+    remote_contacts: list[dict],
+) -> tuple[set[int], set[int]]:
+    """Local IDs omitted from Drive whose names still appear on Drive under other IDs.
+
+    Returns (local IDs to keep, Drive extra IDs that are stale copies of those people).
+    Import used to merge the Drive extra onto the CFS row, then delete the CFS row
+    because its ID was not in the manifest. That is how Bible, Keith and
+    Scarborough, Matt kept vanishing from CFS after they were restored with new IDs.
+    """
+    local_ids = {int(contact_id) for contact_id in local_name_by_id if int(contact_id or 0) > 0}
+    remote_ids = {
+        int(item.get("id") or 0)
+        for item in remote_contacts
+        if isinstance(item, dict) and int(item.get("id") or 0) > 0
+    }
+    extra_name_to_ids: dict[tuple[str, str], set[int]] = {}
+    for item in remote_contacts:
+        if not isinstance(item, dict):
+            continue
+        contact_id = int(item.get("id") or 0)
+        if contact_id <= 0 or contact_id in local_ids:
+            continue
+        name_key = _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
+        if name_key == ("", ""):
+            continue
+        extra_name_to_ids.setdefault(name_key, set()).add(contact_id)
+    if not extra_name_to_ids:
+        return set(), set()
+    keep_local_ids: set[int] = set()
+    drop_extra_ids: set[int] = set()
+    for contact_id in local_ids - remote_ids:
+        name_key = local_name_by_id.get(contact_id)
+        if not name_key or name_key == ("", ""):
+            continue
+        extra_ids = extra_name_to_ids.get(name_key)
+        if extra_ids:
+            keep_local_ids.add(contact_id)
+            drop_extra_ids.update(extra_ids)
+    return keep_local_ids, drop_extra_ids
+
+
 def import_shared_contacts_from_google_drive(
     *,
     access_token: str | None = None,
@@ -6840,14 +6944,18 @@ def import_shared_contacts_from_google_drive(
         return False
 
     with get_connection() as conn:
+        local_rows = conn.execute(
+            """
+            SELECT id, shared_drive_revision, family_name, given_name
+            FROM contacts
+            """
+        ).fetchall()
         local_revision_by_id = {
-            int(row["id"]): int(row["shared_drive_revision"] or 0)
-            for row in conn.execute(
-                """
-                SELECT id, shared_drive_revision
-                FROM contacts
-                """
-            ).fetchall()
+            int(row["id"]): int(row["shared_drive_revision"] or 0) for row in local_rows
+        }
+        local_name_by_id = {
+            int(row["id"]): _contact_name_identity_key(row["given_name"], row["family_name"])
+            for row in local_rows
         }
 
     remote_contacts = [
@@ -6878,6 +6986,28 @@ def import_shared_contacts_from_google_drive(
         )
     ]
     removed_contact_ids = set(local_revision_by_id) - remote_ids
+    keep_renumbered_ids, stale_drive_extra_ids = _drive_renumbered_id_delta(
+        local_name_by_id,
+        remote_contacts,
+    )
+    if stale_drive_extra_ids:
+        changed_contacts = [
+            item
+            for item in changed_contacts
+            if int(item.get("id") or 0) not in stale_drive_extra_ids
+        ]
+    if keep_renumbered_ids:
+        _LOGGER.warning(
+            "Keeping %s local contact(s) omitted from Drive because they still appear "
+            "on Drive under different IDs: %s.",
+            len(keep_renumbered_ids),
+            ", ".join(str(contact_id) for contact_id in sorted(keep_renumbered_ids)[:20]),
+        )
+        removed_contact_ids -= keep_renumbered_ids
+        if _this_copy_holds_editor_lock():
+            for contact_id in sorted(keep_renumbered_ids):
+                mark_contact_for_drive_export(contact_id)
+            mark_contacts_manifest_for_drive_export()
     if _drive_manifest_should_preserve_local_contacts(local_contact_count, len(remote_contacts)):
         _LOGGER.warning(
             "Keeping %s local contacts instead of adopting a much smaller Drive list (%s).",
@@ -7071,7 +7201,15 @@ def import_shared_contacts_from_google_drive(
             conn.commit()
             return True
 
+        still_on_drive_names = {
+            _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
+            for item in remote_contacts
+        }
+        still_on_drive_names.discard(("", ""))
         for contact_id in sorted(removed_contact_ids):
+            name_key = local_name_by_id.get(contact_id)
+            if name_key and name_key in still_on_drive_names:
+                continue
             _delete_local_contact_record(conn, contact_id)
         if collapse_stale_identity_duplicate_contacts(conn):
             conn.execute(
@@ -7199,6 +7337,24 @@ def _remote_has_custom_drive_photo(remote_row: dict) -> bool:
     photo_path = _clean_contact_photo_path(remote_row.get("photo"))
     drive_file_id = _clean(remote_row.get("photo_drive_file_id"))
     return bool(photo_path and drive_file_id)
+
+
+def _photo_after_google_pull(existing_row: dict, incoming_photo: str) -> str:
+    """Keep a CFS photo when Google omits it or only returns the letter avatar.
+
+    Incremental People updates after a field edit often have no custom photo.
+    Writing that empty value would delete the card photo the user just saw.
+    """
+    existing_photo = _clean(existing_row.get("photo"))
+    incoming = _clean(incoming_photo)
+    existing_local = _clean_contact_photo_path(existing_photo)
+    if existing_local:
+        return existing_local
+    if _remote_has_custom_drive_photo(existing_row):
+        return existing_local or existing_photo
+    if incoming:
+        return incoming
+    return existing_photo
 
 
 def _contact_needs_photo_sync(local_row: dict, remote_row: dict) -> bool:
@@ -8518,10 +8674,11 @@ def export_mobile_pending_shared_contacts_to_google_drive(
     if pending_photo_ids:
         _sync_pending_contact_photos_to_google_drive(token, resolved_storage["contact_photos_folder_id"])
 
-    existing_manifest = _drive_load_json_file_content(token, resolved_storage["contacts_current_file_id"])
+    existing_manifest = _drive_load_contacts_manifest_cached(token, resolved_storage)
     if str(existing_manifest.get("format") or "").strip() != "contactsfreeshare.shared_contacts.v2":
         return 0
 
+    keep_unseen_drive_ids = _keep_drive_ids_not_in_local_for_incremental_export()
     contact_record_files: dict[str, dict] = {}
     uploaded_contact_ids: list[int] = []
     with get_connection() as conn:
@@ -8563,23 +8720,24 @@ def export_mobile_pending_shared_contacts_to_google_drive(
             )
 
         if uploaded_contact_ids:
-            manifest_payload = _replace_shared_contacts_manifest_from_local(
+            manifest_payload = _patch_uploaded_contacts_into_existing_manifest(
                 conn,
-                existing_manifest=existing_manifest,
-                refreshed_contact_ids=uploaded_contact_ids,
-                keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
+                existing_manifest,
+                uploaded_contact_ids,
+                drop_drive_ids_not_in_local=not keep_unseen_drive_ids,
             )
             _drive_update_json_file_content(token, resolved_storage["contacts_current_file_id"], manifest_payload)
-            for file_name in _removed_contact_record_file_names(existing_manifest, manifest_payload):
-                file_item = _drive_find_child(
-                    token,
-                    parent_id=resolved_storage["contact_records_folder_id"],
-                    name=file_name,
-                    mime_type="application/json",
-                )
-                file_id = _clean((file_item or {}).get("id"))
-                if file_id:
-                    _drive_delete_file_if_exists(token, file_id)
+            if not keep_unseen_drive_ids:
+                for file_name in _removed_contact_record_file_names(existing_manifest, manifest_payload):
+                    file_item = _drive_find_child(
+                        token,
+                        parent_id=resolved_storage["contact_records_folder_id"],
+                        name=file_name,
+                        mime_type="application/json",
+                    )
+                    file_id = _clean((file_item or {}).get("id"))
+                    if file_id:
+                        _drive_delete_file_if_exists(token, file_id)
             next_contacts_revision, remote_sync_state = _next_dataset_sync_revision(
                 token,
                 resolved_storage,
@@ -8592,6 +8750,11 @@ def export_mobile_pending_shared_contacts_to_google_drive(
             _store_local_sync_revisions(conn=conn, contacts_sync_revision=next_contacts_revision)
         conn.commit()
     return len(uploaded_contact_ids)
+
+
+def _log_mobile_editor_sync(message: str) -> None:
+    print(message, flush=True)
+    _LOGGER.info("%s", message)
 
 
 def sync_mobile_editor_contact_changes() -> dict:
@@ -8619,8 +8782,7 @@ def sync_mobile_editor_contact_changes() -> dict:
             _clean(token_row["google_contacts_sync_token"] if token_row else "")
         )
 
-    # Defer Share Contacts push until after Drive export (same pattern as desktop Upload).
-    # Previously skip_share_sync=True left recipient accounts stale after mobile Editor sync.
+    started = time.perf_counter()
     deferred_share_sync: dict = {}
     contact_upload_count = 0
     if pending_upload > 0:
@@ -8629,30 +8791,64 @@ def sync_mobile_editor_contact_changes() -> dict:
             skip_share_sync=False,
             defer_share_sync_into=deferred_share_sync,
         )
+        _log_mobile_editor_sync(
+            f"Mobile editor sync uploaded {contact_upload_count} Google contact(s) "
+            f"in {time.perf_counter() - started:.2f}s"
+        )
 
     drive_exported = 0
     if pending_drive > 0 or contact_upload_count > 0:
+        drive_started = time.perf_counter()
         access_token, _account_email = _get_valid_access_token()
         storage = _ensure_shared_drive_storage(access_token, contact_only=True)
         drive_exported = export_mobile_pending_shared_contacts_to_google_drive(
             access_token=access_token,
             storage=storage,
         )
+        _log_mobile_editor_sync(
+            f"Mobile editor sync exported {drive_exported} Drive contact(s) "
+            f"in {time.perf_counter() - drive_started:.2f}s"
+        )
 
     person_ids = list(deferred_share_sync.get("person_ids") or [])
     account_email = str(deferred_share_sync.get("account_email") or "").strip()
     if person_ids and account_email:
-        from app.services.share_sync_service import sync_share_app_contact_changes
+        # Share can take 10–30s (sometimes much longer). Don't hold the phone Sync on it.
+        _schedule_share_app_contact_sync(account_email, person_ids)
+        _log_mobile_editor_sync(
+            f"Mobile editor sync scheduled Share notify for {len(person_ids)} contact(s)"
+        )
 
-        try:
-            share_result = sync_share_app_contact_changes(account_email, person_ids)
-        except Exception as exc:
-            share_result = {"ok": False, "reason": _clean(str(exc)) or "share_sync_failed"}
-        record_share_sync_result(account_email, person_ids, share_result)
-
-    download_result = sync_google_contact_changes(
-        force_full_fetch=not has_sync_token,
-        skip_drive_reconcile=True,
+    download_result = {
+        "ok": True,
+        "changed_count": 0,
+        "created_count": 0,
+        "updated_count": 0,
+        "deleted_count": 0,
+        "done": True,
+        "total_available": 0,
+    }
+    # After an upload, People incremental sync usually returns the same contact we
+    # just PATCHed. That extra round-trip is several seconds and can blank photos.
+    # Pull Google changes on the next Sync that has nothing local to upload.
+    if contact_upload_count <= 0 or not has_sync_token:
+        download_started = time.perf_counter()
+        download_result = sync_google_contact_changes(
+            force_full_fetch=not has_sync_token,
+            skip_drive_reconcile=True,
+        )
+        _log_mobile_editor_sync(
+            "Mobile editor sync downloaded Google changes in "
+            f"{time.perf_counter() - download_started:.2f}s "
+            f"(full_fetch={not has_sync_token}, "
+            f"changed={int(download_result.get('changed_count') or 0)})"
+        )
+    else:
+        _log_mobile_editor_sync(
+            f"Mobile editor sync skipped Google download after uploading {contact_upload_count} contact(s)"
+        )
+    _log_mobile_editor_sync(
+        f"Mobile editor sync finished in {time.perf_counter() - started:.2f}s"
     )
     return {
         **download_result,
@@ -8910,18 +9106,24 @@ def _run_signin_sync_job(*, skip_settings: bool = False, storage: dict | None = 
                 remote_sync_state=remote_sync_state,
             )
             _LOGGER.info("Sign-in sync settings phase in %.2fs", time.perf_counter() - phase_started)
-        with get_connection() as conn:
-            _set_signin_sync_state(conn, in_progress=True, phase="contacts", error="")
-            conn.commit()
-        phase_started = time.perf_counter()
-        import_shared_contacts_from_google_drive(
-            access_token=access_token,
-            storage=resolved_storage,
-            remote_sync_state=remote_sync_state,
-            progress_callback=_touch_signin_sync,
-            backfill_manifest_digests=False,
-        )
-        _LOGGER.info("Sign-in sync contacts phase in %.2fs", time.perf_counter() - phase_started)
+        mobile = _is_mobile_data_root()
+        if mobile:
+            # Mobile pulls the contact list from Google People; avoid a second
+            # Drive contacts import competing with that download.
+            _LOGGER.info("Sign-in sync skipping Drive contacts import on mobile")
+        else:
+            with get_connection() as conn:
+                _set_signin_sync_state(conn, in_progress=True, phase="contacts", error="")
+                conn.commit()
+            phase_started = time.perf_counter()
+            import_shared_contacts_from_google_drive(
+                access_token=access_token,
+                storage=resolved_storage,
+                remote_sync_state=remote_sync_state,
+                progress_callback=_touch_signin_sync,
+                backfill_manifest_digests=False,
+            )
+            _LOGGER.info("Sign-in sync contacts phase in %.2fs", time.perf_counter() - phase_started)
 
         # Unlock the UI now. Remaining Drive imports continue in the background.
         with get_connection() as conn:
@@ -9217,6 +9419,28 @@ def probe_remote_editor_lock(
         "owner_name": existing_owner,
         "expires_at": expires_at,
     }
+
+
+def begin_local_editor_session(editor_name: str) -> None:
+    """Open the Editor session on this copy before the Drive lock write finishes.
+
+    Mobile sign-in uses this so the contacts list is editable immediately. The
+    real Drive lock is acquired in the background a moment later.
+    """
+    normalized_name = _clean(editor_name)
+    if not normalized_name:
+        return
+    state = get_google_sync_summary().get("state") or {}
+    timeout_minutes = _normalize_editor_timeout_minutes(state.get("editor_lock_timeout_minutes"))
+    expires_at = _utc_now() + timedelta(minutes=timeout_minutes)
+    _set_editor_session(
+        mode="edit",
+        editor_name=normalized_name,
+        session_id=secrets.token_urlsafe(18),
+        owner_name=normalized_name,
+        expires_at=expires_at.isoformat(),
+        pending_editor_name="",
+    )
 
 
 def acquire_editor_lock(
@@ -10087,6 +10311,11 @@ def import_app_revisions_from_google_drive() -> list[dict]:
 
 
 def _contact_groups_map(access_token: str) -> dict[str, str]:
+    cache_key = str(hash(access_token))
+    now = time.monotonic()
+    cached = _CONTACT_GROUPS_CACHE.get(cache_key)
+    if cached and now - cached[0] < _CONTACT_GROUPS_CACHE_TTL_SECONDS:
+        return dict(cached[1])
     groups: dict[str, str] = {}
     page_token = ""
     for _ in range(20):
@@ -10103,6 +10332,7 @@ def _contact_groups_map(access_token: str) -> dict[str, str]:
         page_token = str(payload.get("nextPageToken") or "")
         if not page_token:
             break
+    _CONTACT_GROUPS_CACHE[cache_key] = (now, dict(groups))
     return groups
 
 
@@ -11594,6 +11824,36 @@ def _process_delete_queue_entry(
         )
 
 
+def _google_photo_push_needed(contact: dict) -> bool:
+    """True when this upsert must call updateContactPhoto or deleteContactPhoto.
+
+    People photo uploads are often 15–30s. An ordinary field edit leaves
+    photo_needs_export at 0, so skip the extra Google photo round-trip.
+    """
+    return int(contact.get("photo_needs_export") or 0) == 1
+
+
+def _sync_google_contact_photo_if_needed(
+    access_token: str,
+    google_contact_id: str,
+    contact: dict,
+    *,
+    is_new_google_contact: bool,
+) -> None:
+    if not is_new_google_contact and not _google_photo_push_needed(contact):
+        return
+    photo_bytes = _local_contact_photo_bytes(contact.get("photo"))
+    if photo_bytes:
+        _update_google_contact_photo(access_token, google_contact_id, photo_bytes)
+        return
+    if is_new_google_contact or _clean(contact.get("photo")):
+        return
+    try:
+        _delete_google_contact_photo(access_token, google_contact_id)
+    except (RuntimeError, HTTPError, URLError):
+        pass
+
+
 def _process_upsert_queue_entry(
     conn,
     access_token: str,
@@ -11667,9 +11927,12 @@ def _process_upsert_queue_entry(
         _update_local_contact_google_state(conn, contact_id, resource_name, etag, "synced")
         current_person = created
         _sync_google_contact_groups(access_token, resource_name, current_person, desired_group_names, resource_to_name, name_to_resource)
-        photo_bytes = _local_contact_photo_bytes(contact.get("photo"))
-        if photo_bytes:
-            _update_google_contact_photo(access_token, resource_name, photo_bytes)
+        _sync_google_contact_photo_if_needed(
+            access_token,
+            resource_name,
+            contact,
+            is_new_google_contact=True,
+        )
         return
 
     source_payload = _google_contact_source_for_update(current_person)
@@ -11714,15 +11977,12 @@ def _process_upsert_queue_entry(
         )
     else:
         _sync_google_contact_groups(access_token, google_contact_id, current_person, desired_group_names, resource_to_name, name_to_resource)
-    photo_bytes = _local_contact_photo_bytes(contact.get("photo"))
-    if photo_bytes:
-        _update_google_contact_photo(access_token, google_contact_id, photo_bytes)
-    elif not _clean(contact.get("photo")):
-        # Intentionally cleared in CFS — remove custom Google photo so stock avatar shows.
-        try:
-            _delete_google_contact_photo(access_token, google_contact_id)
-        except (RuntimeError, HTTPError, URLError):
-            pass
+    _sync_google_contact_photo_if_needed(
+        access_token,
+        google_contact_id,
+        contact,
+        is_new_google_contact=False,
+    )
     previous_group_names = _previous_group_names_from_payload(queue_payload)
     if previous_group_names and group_sync_batch is None:
         _cleanup_empty_contact_groups(
@@ -12067,8 +12327,7 @@ def _update_contact_from_google_person(conn, contact_id: int, fields: dict) -> N
     local_relationships = _load_contact_children(conn, "relationships", contact_id)
     photo = fields["photo"]
     existing_row = dict(existing) if existing else {}
-    if existing_row and _remote_has_custom_drive_photo(existing_row):
-        photo = _clean_contact_photo_path(existing_row["photo"])
+    photo = _photo_after_google_pull(existing_row, photo)
     incoming_mtg = _clean(fields.get("mtg_home_elder_flag")) or _mtg_home_elder_flag_from_user_defined(
         fields.get("user_defined")
     )

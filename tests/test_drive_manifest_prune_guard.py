@@ -332,6 +332,92 @@ class SmallerDriveManifestImportTests(unittest.TestCase):
             [29, 30],
         )
 
+    def test_does_not_delete_contacts_that_drive_still_lists_under_new_ids(self) -> None:
+        self.conn.execute(
+            "UPDATE contacts SET family_name = ?, given_name = ? WHERE id = 29",
+            ("Bible", "Keith"),
+        )
+        self.conn.execute(
+            "UPDATE contacts SET family_name = ?, given_name = ? WHERE id = 30",
+            ("Scarborough", "Matt"),
+        )
+        self.conn.commit()
+        manifest = self._overlapping_manifest_omitting({29, 30})
+        manifest["contacts"].extend(
+            [
+                {
+                    "id": 9001,
+                    "family_name": "Bible",
+                    "given_name": "Keith",
+                    "shared_drive_revision": 1,
+                    "file_name": "contact_9001.json",
+                },
+                {
+                    "id": 9002,
+                    "family_name": "Scarborough",
+                    "given_name": "Matt",
+                    "shared_drive_revision": 1,
+                    "file_name": "contact_9002.json",
+                },
+            ]
+        )
+
+        with (
+            patch.object(
+                gss,
+                "get_google_sync_summary",
+                return_value={"state": {"contacts_sync_revision": 4}},
+            ),
+            patch.object(gss, "_this_copy_holds_editor_lock", return_value=False),
+            patch.object(gss, "_drive_load_json_file_content", return_value=manifest),
+            patch.object(gss, "_delete_local_contact_record") as delete_local,
+            patch.object(gss, "_store_local_sync_revisions"),
+            patch.object(gss, "_replace_contact_assignment_options"),
+            patch.object(gss, "collapse_stale_identity_duplicate_contacts", return_value=[]),
+            patch.object(gss, "_import_changed_contact_photos_from_google_drive"),
+        ):
+            result = gss.import_shared_contacts_from_google_drive(
+                access_token="token",
+                storage={"contacts_current_file_id": "current"},
+                remote_sync_state={"contacts_sync_revision": 5},
+                backfill_manifest_digests=False,
+            )
+
+        self.assertTrue(result)
+        delete_local.assert_not_called()
+        remaining = {
+            int(row["id"])
+            for row in self.conn.execute("SELECT id FROM contacts").fetchall()
+        }
+        self.assertIn(29, remaining)
+        self.assertIn(30, remaining)
+        self.assertNotIn(9001, remaining)
+        self.assertNotIn(9002, remaining)
+
+
+class DriveRenumberedIdDeltaTests(unittest.TestCase):
+    def test_matches_bible_and_scarborough_across_id_spaces(self) -> None:
+        local_name_by_id = {
+            29: ("keith", "bible"),
+            30: ("matt", "scarborough"),
+            1: ("jane", "doe"),
+        }
+        remote = [
+            {"id": 1, "given_name": "Jane", "family_name": "Doe"},
+            {"id": 9001, "given_name": "Keith", "family_name": "Bible"},
+            {"id": 9002, "given_name": "Matt", "family_name": "Scarborough"},
+        ]
+        keep, drop = gss._drive_renumbered_id_delta(local_name_by_id, remote)
+        self.assertEqual(keep, {29, 30})
+        self.assertEqual(drop, {9001, 9002})
+
+    def test_true_delete_is_not_treated_as_renumbered(self) -> None:
+        local_name_by_id = {29: ("keith", "bible"), 30: ("matt", "scarborough")}
+        remote = [{"id": 1, "given_name": "Jane", "family_name": "Doe"}]
+        keep, drop = gss._drive_renumbered_id_delta(local_name_by_id, remote)
+        self.assertEqual(keep, set())
+        self.assertEqual(drop, set())
+
 
 class EditorLockDuringSigninTests(unittest.TestCase):
     def test_editor_lock_counts_during_signin_sync(self) -> None:
@@ -349,7 +435,7 @@ class EditorLockDuringSigninTests(unittest.TestCase):
         with patch.object(gss, "get_google_sync_summary", return_value=summary):
             self.assertTrue(gss._this_copy_holds_editor_lock())
             self.assertFalse(gss.is_editing_allowed())
-            self.assertFalse(gss._keep_drive_ids_not_in_local_for_incremental_export())
+            self.assertTrue(gss._keep_drive_ids_not_in_local_for_incremental_export())
 
     def test_pending_editor_does_not_hold_lock(self) -> None:
         summary = {

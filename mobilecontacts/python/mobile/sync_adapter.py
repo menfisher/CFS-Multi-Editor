@@ -132,6 +132,8 @@ def ensure_shared_group_label() -> None:
     """
     from app.services.preset_service import get_shared_contacts_group_name
 
+    if get_shared_contacts_group_name() != LEGACY_SHARED_GROUP_NAME:
+        return
     try:
         import_book_layouts_from_google_drive(export_if_missing=False)
     except Exception as exc:

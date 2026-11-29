@@ -43,6 +43,29 @@ class RosterReportTests(unittest.TestCase):
         self.assertFalse(report["mismatch"])
         self.assertEqual(report["issues"], [])
 
+    def test_same_drive_names_under_different_ids_are_renumbered(self) -> None:
+        report = build_roster_report(
+            cfs_people=[
+                {"id": 3911, "google_contact_id": "people/bible", "name": "Bible, Keith"},
+                {"id": 3912, "google_contact_id": "people/matt", "name": "Scarborough, Matt"},
+            ],
+            google_people=[
+                {"id": "people/bible", "name": "Bible, Keith"},
+                {"id": "people/matt", "name": "Scarborough, Matt"},
+            ],
+            drive_ids={29, 30},
+            drive_labels={29: "Bible, Keith", 30: "Scarborough, Matt"},
+            recipient_maps={"a@gmail.com": {"people/bible", "people/matt"}},
+        )
+        kinds = {item["kind"] for item in report["issues"]}
+        self.assertEqual(kinds, {"drive_renumbered"})
+        self.assertTrue(report["fixable"])
+        text = " ".join(item["text"] for item in report["issues"])
+        self.assertIn("Bible, Keith", text)
+        self.assertIn("Scarborough, Matt", text)
+        self.assertIn("old IDs", text)
+        self.assertNotIn("no longer in CFS", text)
+
     def test_ids_and_extras_are_reported(self) -> None:
         report = self._report(
             google=[{"id": "people/c1", "name": "Burns, Chad"}, {"id": "people/cX", "name": "Stray, Sam"}],

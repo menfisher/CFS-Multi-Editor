@@ -356,14 +356,13 @@
       if (needsGoogleRefresh && window.MobileBusy) {
         const busy = window.MobileBusy.show({
           title: "Downloading contacts",
-          message: "Still fetching the first batch from Google. 0 contacts saved so far.",
+          message: "Still fetching the first batch from Google. 0 contacts saved so far. Dismiss to open a contact while download continues in the background.",
           allowDismiss: true,
           onDismiss: () => {
             downloadCancelled = true;
           },
         });
-        downloadContacts(busy);
-        return;
+        void downloadContacts(busy);
       }
 
       const syncForm = document.getElementById("mobile-contacts-sync-form");

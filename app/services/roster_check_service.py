@@ -232,6 +232,18 @@ def condense_card_check(result: dict | None) -> dict:
     }
 
 
+def _partition_renumbered_drive_labels(
+    drive_missing: list[str],
+    drive_extra: list[str],
+) -> tuple[list[str], list[str], list[str]]:
+    extra_set = {str(item).strip() for item in drive_extra if str(item).strip()}
+    remapped = [name for name in drive_missing if str(name).strip() in extra_set]
+    remapped_set = set(remapped)
+    still_extra = [name for name in drive_extra if str(name).strip() not in remapped_set]
+    still_missing = [name for name in drive_missing if str(name).strip() not in remapped_set]
+    return remapped, still_missing, still_extra
+
+
 def build_roster_issues(
     *,
     google_missing: list[str],
@@ -243,27 +255,40 @@ def build_roster_issues(
 ) -> list[dict]:
     """Plain-English problems for the banner. fixable=False means the person must choose."""
     issues: list[dict] = []
-    if drive_extra:
+    remapped, still_missing, still_extra = _partition_renumbered_drive_labels(drive_missing, drive_extra)
+    if remapped:
+        issues.append(
+            {
+                "kind": "drive_renumbered",
+                "fixable": True,
+                "text": (
+                    f"Google Drive still has {_plural(len(remapped), 'contact')} under old IDs "
+                    f"that CFS already has under new IDs: {_sample_labels(remapped)}. "
+                    f"CFS IDs will be published to Drive."
+                ),
+            }
+        )
+    if still_extra:
         issues.append(
             {
                 "kind": "drive_extra",
                 "fixable": True,
                 "text": (
-                    f"Google Drive still lists {_plural(len(drive_extra), 'contact')} that "
-                    f"{'is' if len(drive_extra) == 1 else 'are'} no longer in CFS: "
-                    f"{_sample_labels(drive_extra)}."
+                    f"Google Drive still lists {_plural(len(still_extra), 'contact')} that "
+                    f"{'is' if len(still_extra) == 1 else 'are'} no longer in CFS: "
+                    f"{_sample_labels(still_extra)}."
                 ),
             }
         )
-    if drive_missing:
+    if still_missing:
         issues.append(
             {
                 "kind": "drive_missing",
                 "fixable": True,
                 "text": (
-                    f"Google Drive is missing {_plural(len(drive_missing), 'contact')} that "
-                    f"{'is' if len(drive_missing) == 1 else 'are'} in CFS: "
-                    f"{_sample_labels(drive_missing)}."
+                    f"Google Drive is missing {_plural(len(still_missing), 'contact')} that "
+                    f"{'is' if len(still_missing) == 1 else 'are'} in CFS: "
+                    f"{_sample_labels(still_missing)}."
                 ),
             }
         )
@@ -368,11 +393,16 @@ def _roster_alert_lines(
             parts.append(f"extra {_sample_labels(google_extra)}")
         lines.append("Owner Google: " + "; ".join(parts) + ".")
     if drive_missing or drive_extra:
+        remapped, still_missing, still_extra = _partition_renumbered_drive_labels(
+            drive_missing, drive_extra
+        )
         parts = []
-        if drive_missing:
-            parts.append(f"missing {_sample_labels(drive_missing)}")
-        if drive_extra:
-            parts.append(f"extra {_sample_labels(drive_extra)}")
+        if remapped:
+            parts.append(f"same people under old IDs {_sample_labels(remapped)}")
+        if still_missing:
+            parts.append(f"missing {_sample_labels(still_missing)}")
+        if still_extra:
+            parts.append(f"extra {_sample_labels(still_extra)}")
         lines.append("Drive: " + "; ".join(parts) + ".")
     for item in recipients:
         if not item["missing"] and not item["extra_count"]:

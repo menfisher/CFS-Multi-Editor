@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, RedirectResponse
 
 from app.services.google_sync_service import (
     acquire_editor_lock,
+    begin_local_editor_session,
     clear_access_session,
     disconnect_google_account,
     export_changes_list_to_google_drive,
@@ -26,6 +27,7 @@ from app.services.google_sync_service import (
     record_google_sync_error,
     save_access_session,
     set_pending_editor_name,
+    start_google_signin_sync,
     verify_editor_secret,
 )
 
@@ -288,6 +290,41 @@ def _sync_editor_settings_after_sign_in() -> None:
         pass
 
 
+def _background_complete_editor_lock(email: str, pending_name: str) -> None:
+    """Write the Drive editor lock after the contacts page is already open."""
+    normalized = str(email or "").strip()
+    editor_name = str(pending_name or "").strip()
+    if not normalized or not editor_name:
+        return
+
+    def _run() -> None:
+        try:
+            with user_db_write_lock(normalized):
+                with mobile_user_db_session(normalized):
+                    lock_probe = probe_remote_editor_lock(
+                        pending_editor_name=editor_name,
+                        apply_blocked_state=True,
+                    )
+                    if lock_probe.get("blocked"):
+                        return
+                    result = acquire_editor_lock(
+                        editor_name,
+                        settings_loaded=_editor_secret_configured(),
+                        start_signin_sync=False,
+                        minimal_drive_storage=True,
+                    )
+                    if str(result.get("status") or "") == "acquired":
+                        start_google_signin_sync()
+        except Exception:
+            pass
+
+    threading.Thread(
+        target=_run,
+        daemon=True,
+        name="mobile-editor-drive-lock",
+    ).start()
+
+
 def _background_editor_sign_in_sync(email: str) -> None:
     normalized = str(email or "").strip()
     if not normalized:
@@ -309,52 +346,25 @@ def _background_editor_sign_in_sync(email: str) -> None:
 
 
 def _complete_editor_sign_in(email: str, pending_name: str, pending_secret: str) -> tuple[str | None, bool]:
+    """Verify the Editor password locally and open the contacts page immediately.
+
+    Drive lock probe/acquire runs in the background so Finishing sign-in is not
+    blocked on Google Drive.
+    """
     try:
-        lock_probe = probe_remote_editor_lock(
-            pending_editor_name=pending_name,
-            apply_blocked_state=True,
-        )
-        if lock_probe.get("blocked"):
-            return (
-                format_editor_lock_blocked_message(
-                    owner_name=str(lock_probe.get("owner_name") or ""),
-                    expires_at=str(lock_probe.get("expires_at") or ""),
-                ),
-                True,
-            )
         if not _editor_secret_configured():
             import_shared_settings_from_google_drive(export_if_missing=False)
         if not verify_editor_secret(pending_secret):
             return "Editor password is not correct.", False
         set_pending_editor_name(pending_name)
-        result = acquire_editor_lock(
-            pending_name,
-            settings_loaded=_editor_secret_configured(),
-            start_signin_sync=True,
-            minimal_drive_storage=True,
-        )
+        save_access_session("editor", pending_name)
+        begin_local_editor_session(pending_name)
+        record_google_sync_error("")
+        _background_complete_editor_lock(email, pending_name)
     except (RuntimeError, HTTPError, URLError) as exc:
         message = str(exc).strip() or "Editor sign-in failed."
         record_google_sync_error(message)
         return message, False
-    status = str(result.get("status") or "")
-    if status != "acquired":
-        if status == "blocked":
-            return (
-                format_editor_lock_blocked_message(
-                    owner_name=str(result.get("owner_name") or ""),
-                    expires_at=str(result.get("expires_at") or ""),
-                ),
-                True,
-            )
-        if status == "stale":
-            return (
-                "The previous Editor session is stale. Sign in on desktop to confirm takeover.",
-                False,
-            )
-        return "Editor sign-in failed.", False
-    save_access_session("editor", pending_name)
-    record_google_sync_error("")
     return None, False
 
 

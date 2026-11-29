@@ -1290,11 +1290,11 @@ def get_contact_detail(contact_id: int) -> dict | None:
     if photo:
         from app.services.google_sync_service import CONTACT_PHOTO_STATIC_PREFIX, google_photo_display_url
 
+        # Keep contact.photo as the stored value so an edit save cannot rewrite a
+        # resized Google display URL (or blank the photo) as a photo change.
         if photo.startswith(CONTACT_PHOTO_STATIC_PREFIX):
-            contact["photo"] = photo
             contact["photo_large"] = photo
         else:
-            contact["photo"] = google_photo_display_url(photo, size=168)
             contact["photo_large"] = google_photo_display_url(photo, size=2048)
     else:
         contact["photo_large"] = ""
@@ -1548,13 +1548,25 @@ def _is_local_contact_photo(photo_url: str | None) -> bool:
     return _clean_text(photo_url).startswith(LOCAL_CONTACT_PHOTO_PREFIX)
 
 
+_GOOGLE_PHOTO_SIZE_RE = re.compile(r"=s\d+(-[a-z0-9]+)?", re.I)
+
+
+def _canonical_photo_url(value: object) -> str:
+    text = _clean_text(value)
+    if not text:
+        return ""
+    text = _GOOGLE_PHOTO_SIZE_RE.sub("", text)
+    text = re.sub(r"([?&])sz=\d+", "", text, flags=re.I)
+    return text.rstrip("?&")
+
+
 def _next_photo_sync_fields(existing_contact: dict | None, next_photo: str) -> dict:
     existing = existing_contact or {}
     current_photo = _clean_text(existing.get("photo"))
     current_drive_file_id = _clean_text(existing.get("photo_drive_file_id"))
     current_revision = int(existing.get("photo_sync_revision") or 0)
     next_photo_clean = _clean_text(next_photo)
-    if next_photo_clean == current_photo:
+    if next_photo_clean == current_photo or _canonical_photo_url(next_photo_clean) == _canonical_photo_url(current_photo):
         return {
             "photo_drive_file_id": current_drive_file_id,
             "photo_sync_revision": current_revision,
@@ -2121,6 +2133,11 @@ def update_contact(contact_id: int, payload: dict, *, queue_google_sync: bool = 
     if not existing_contact:
         return False
 
+    incoming_photo = _clean_text(payload.get("photo"))
+    existing_photo = _clean_text(existing_contact.get("photo"))
+    if not incoming_photo and existing_photo and not payload.get("clear_photo"):
+        incoming_photo = existing_photo
+
     core_fields = {
         "selected": _clean_text(payload.get("selected")),
         "google_contact_id": _clean_text(payload.get("google_contact_id")),
@@ -2133,7 +2150,7 @@ def update_contact(contact_id: int, payload: dict, *, queue_google_sync: bool = 
         "group_membership": "",
         "family_name": _clean_text(payload.get("family_name")),
         "given_name": _clean_text(payload.get("given_name")),
-        "photo": _clean_text(payload.get("photo")),
+        "photo": incoming_photo,
         "birthday": _clean_text(payload.get("birthday")),
         "notes": _clean_text(payload.get("notes")),
         # A payload without the key must never blank the code; only an explicit empty value clears it.
@@ -2433,6 +2450,7 @@ def remove_contact_photo(
                 return "contact_photo_remove_failed"
             payload = _build_contact_update_payload(contact)
             payload["photo"] = stock_photo_url
+            payload["clear_photo"] = True
             payload["google_contact_id"] = google_contact_id
             if not update_contact(contact_id, payload, queue_google_sync=queue_google_sync):
                 return "contact_photo_remove_failed"
@@ -2445,6 +2463,7 @@ def remove_contact_photo(
     payload = _build_contact_update_payload(contact)
     # Prefer Google's stock letter avatar URL in the app DB; fall back to empty (local letter).
     payload["photo"] = stock_photo_url
+    payload["clear_photo"] = True
     payload["google_contact_id"] = google_contact_id
     if not update_contact(contact_id, payload, queue_google_sync=queue_google_sync):
         return "contact_photo_remove_failed"

@@ -8,8 +8,8 @@
 </head>
 <body class="mobile-shell mobile-home-page">
   <main class="mobile-panel mobile-home-panel">
-    <h1>Finishing sign-in</h1>
-    <p class="mobile-home-lead" id="mobile-auth-callback-message">Completing Google sign-in…</p>
+    <h1>Opening contacts</h1>
+    <p class="mobile-home-lead" id="mobile-auth-callback-message">Signed in. Opening your contacts…</p>
   </main>
   <script>
     window.addEventListener("DOMContentLoaded", () => {
@@ -35,7 +35,7 @@
       }
 
       if (messageEl) {
-        messageEl.textContent = "Completing Google sign-in…";
+        messageEl.textContent = "Saving Google sign-in…";
       }
 
       const controller = new AbortController();
@@ -59,7 +59,7 @@
             throw new Error(payload?.error || `Sign-in failed (${response.status}).`);
           }
           if (messageEl) {
-            messageEl.textContent = "Signed in. Opening app…";
+            messageEl.textContent = "Signed in. Opening contacts…";
           }
           window.location.replace(payload.redirect || "/");
         })

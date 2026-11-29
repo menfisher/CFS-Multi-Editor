@@ -125,6 +125,36 @@ class GoogleSyncDriveExportReconcileTests(unittest.TestCase):
         row = dict(self.conn.execute("SELECT photo FROM contacts WHERE id = 1").fetchone())
         self.assertEqual(row["photo"], "/static/uploads/contact_photos/contact_1_photo.jpg")
 
+    def test_google_pull_empty_photo_does_not_wipe_local_path(self) -> None:
+        self.conn.execute(
+            "UPDATE contacts SET photo_drive_file_id = '' WHERE id = 1"
+        )
+        _update_contact_from_google_person(
+            self.conn,
+            1,
+            {
+                "resource_name": "people/c1",
+                "etag": "etag-new",
+                "fields_text": "",
+                "meetings_text": "",
+                "group_names": [],
+                "family_name": "Smith",
+                "given_name": "Jane",
+                "photo": "",
+                "birthday": "",
+                "notes": "",
+                "relations": [],
+                "phones": [],
+                "emails": [],
+                "addresses": [],
+                "user_defined": [],
+                "user_defined_coordinates": {},
+                "url_coordinate_candidates": [],
+            },
+        )
+        row = dict(self.conn.execute("SELECT photo FROM contacts WHERE id = 1").fetchone())
+        self.assertEqual(row["photo"], "/static/uploads/contact_photos/contact_1_photo.jpg")
+
     def test_shared_contact_drive_export_not_needed_when_drive_matches(self) -> None:
         payload = {
             "format": "contactsfreeshare.shared_contact.v1",
