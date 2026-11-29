@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.264",
+      "version": "1.265",
       "date_display": "11/29/2026",
+      "description": "The roster banner now names every Share problem, including duplicate cards across groups, and Fix automatically repairs them."
+    },
+    {
+      "date_display": "11/29/2026",
+      "version": "1.264",
       "description": "Fix automatically now repairs Share cards it lost track of, starts right away, and keeps renumbered contacts like Bible and Scarborough."
     },
     {
