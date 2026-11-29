@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.265",
+      "version": "1.266",
       "date_display": "11/29/2026",
+      "description": "The roster banner now names the exact problem, Fix automatically explains what is blocking it, and Share retries groups that hit Google timeouts."
+    },
+    {
+      "date_display": "11/29/2026",
+      "version": "1.265",
       "description": "The roster banner now names every Share problem, including duplicate cards across groups, and Fix automatically repairs them."
     },
     {
