@@ -204,6 +204,7 @@ def condense_card_check(result: dict | None) -> dict:
         "not_in_group": 0,
         "duplicates": 0,
         "foreign": 0,
+        "split": 0,
     }
     names: dict[str, list[str]] = {
         key: []
@@ -215,6 +216,7 @@ def condense_card_check(result: dict | None) -> dict:
             "not_in_group",
             "duplicates",
             "foreign",
+            "split",
         )
     }
     problem_groups = 0
@@ -231,9 +233,18 @@ def condense_card_check(result: dict | None) -> dict:
                 label = str(label).strip()
                 if label and label not in names[key]:
                     names[key].append(label)
+    # Cross-group duplicates: one person with two cards, each group pointing at a
+    # different one. Share counts these in `changes` but not in any group.
+    split = result.get("split_cards") if isinstance(result.get("split_cards"), dict) else {}
+    counts["split"] = int(split.get("remaining") or 0)
+    for label in split.get("sample") or []:
+        label = str(label).strip()
+        if label and label not in names["split"]:
+            names["split"].append(label)
     return {
         "ok": bool(result.get("ok")),
         "clean": bool(result.get("clean")),
+        "partial": bool(result.get("partial")),
         "changes": int(result.get("changes") or 0),
         "reason": str(result.get("reason") or ""),
         "message": str(result.get("message") or ""),
@@ -368,6 +379,16 @@ def build_roster_issues(
                 )
             if counts["foreign"]:
                 parts.append(f"has {_plural(counts['foreign'], 'unrecognized card')} in the shared group")
+            if counts.get("split"):
+                label = _sample_labels(names.get("split") or [], 6)
+                parts.append(
+                    f"has {_plural(counts['split'], 'extra copy of a card')} across groups"
+                    + (f" ({label})" if label else "")
+                )
+            if not parts:
+                parts.append(
+                    f"has {_plural(int(card.get('changes') or 0), 'card problem')} Share could not name"
+                )
         if parts:
             issues.append({"kind": "recipient", "email": email, "fixable": True, "text": f"{email} " + "; ".join(parts) + "."})
         elif card and not card.get("ok") and card.get("reason") not in ("", None):

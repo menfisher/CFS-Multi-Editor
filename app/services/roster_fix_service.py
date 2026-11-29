@@ -415,7 +415,7 @@ def _recipient_has_card_drift(card: dict) -> bool:
     counts = card.get("counts") if isinstance(card.get("counts"), dict) else {}
     return any(
         int(counts.get(key) or 0)
-        for key in ("missing", "adopt", "linked_elsewhere", "wrong_card", "not_in_group", "duplicates", "foreign")
+        for key in ("missing", "adopt", "linked_elsewhere", "wrong_card", "not_in_group", "duplicates", "foreign", "split")
     )
 
 

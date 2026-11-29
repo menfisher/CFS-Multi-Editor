@@ -111,6 +111,27 @@ class RosterReportTests(unittest.TestCase):
         self.assertIn("Scarborough, Matt", text)
 
 
+    def test_cross_group_split_cards_are_named_not_silent(self) -> None:
+        reply = _card_reply()
+        reply["changes"] = 2
+        reply["split_cards"] = {"remaining": 2, "extra_cards": 2, "sample": ["Bible, Keith"]}
+        cards = {"recipients": {"a@gmail.com": condense_card_check(reply)}}
+        report = self._report(cards=cards)
+        self.assertTrue(report["mismatch"])
+        text = " ".join(item["text"] for item in report["issues"])
+        self.assertIn("across groups", text)
+        self.assertIn("Bible, Keith", text)
+        self.assertTrue(fix._recipient_has_card_drift(cards["recipients"]["a@gmail.com"]))
+
+    def test_unnamed_card_changes_still_produce_an_issue(self) -> None:
+        reply = _card_reply()
+        reply["changes"] = 3
+        cards = {"recipients": {"a@gmail.com": condense_card_check(reply)}}
+        report = self._report(cards=cards)
+        self.assertTrue(report["mismatch"])
+        self.assertTrue(report["issues"])
+
+
 class RosterFixRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tempdir = tempfile.TemporaryDirectory()
