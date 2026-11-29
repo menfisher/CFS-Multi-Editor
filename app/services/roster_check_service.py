@@ -164,7 +164,9 @@ def build_roster_report(
         recipients=recipients,
         share_cards=share_cards,
     )
+    headline = build_roster_headline(issues)
     return {
+        "headline": headline,
         "checked_at": _now_text(),
         "mismatch": mismatch,
         "issues": issues,
@@ -264,6 +266,45 @@ def _partition_renumbered_drive_labels(
     still_extra = [name for name in drive_extra if str(name).strip() not in remapped_set]
     still_missing = [name for name in drive_missing if str(name).strip() not in remapped_set]
     return remapped, still_missing, still_extra
+
+
+def build_roster_headline(issues: list[dict]) -> str:
+    """One specific sentence for the banner title instead of a generic mismatch."""
+    if not issues:
+        return ""
+    recipient_lines = [item for item in issues if item.get("kind") == "recipient"]
+    phrases: list[str] = []
+    kinds = {item.get("kind") for item in issues}
+    if "google_extra" in kinds:
+        phrases.append("the owner's Google account has contacts CFS does not")
+    if "google_missing" in kinds:
+        phrases.append("the owner's Google account is missing contacts")
+    if kinds & {"drive_extra", "drive_missing", "drive_renumbered"}:
+        phrases.append("Google Drive is out of step with CFS")
+    for item in recipient_lines:
+        email = str(item.get("email") or "").strip()
+        text = str(item.get("text") or "")
+        if "two cards for the same person" in text:
+            what = "has duplicate cards"
+        elif "lost track" in text:
+            what = "has cards Share lost track of"
+        elif "missing" in text:
+            what = "is missing cards"
+        elif "old link" in text:
+            what = "has old links to deleted contacts"
+        elif "could not name" in text:
+            what = "has card problems Share could not identify"
+        else:
+            what = "needs card repairs"
+        phrases.append(f"Share {what} for {email}")
+    if "recipient_unchecked" in kinds:
+        phrases.append("Share could not check some recipients' cards")
+    if not phrases:
+        return ""
+    shown = phrases[:2]
+    extra = len(phrases) - len(shown)
+    text = "; ".join(shown) + (f"; and {extra} more" if extra else "")
+    return text[0].upper() + text[1:] + "."
 
 
 def build_roster_issues(
@@ -382,7 +423,7 @@ def build_roster_issues(
             if counts.get("split"):
                 label = _sample_labels(names.get("split") or [], 6)
                 parts.append(
-                    f"has {_plural(counts['split'], 'extra copy of a card')} across groups"
+                    "has two cards for the same person in different groups"
                     + (f" ({label})" if label else "")
                 )
             if not parts:

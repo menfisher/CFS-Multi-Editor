@@ -311,7 +311,9 @@ def count_active_push_jobs_for_owner(owner: str) -> int:
     return int(row["count"] or 0) if row else 0
 
 
-def count_active_push_jobs_blocking_recipient(owner: str, recipient_email: str) -> int:
+def list_active_push_jobs_blocking_recipient(
+    owner: str, recipient_email: str
+) -> list[dict[str, Any]]:
     """Jobs that would race a card fix for this recipient.
 
     Owner-wide batches (empty recipient_email) touch every copy. Another
@@ -320,9 +322,9 @@ def count_active_push_jobs_blocking_recipient(owner: str, recipient_email: str) 
     owner_key = normalize_email(owner)
     recipient_key = normalize_email(recipient_email)
     with connect() as conn:
-        row = conn.execute(
+        rows = conn.execute(
             """
-            SELECT COUNT(*) AS count FROM share_push_jobs
+            SELECT * FROM share_push_jobs
             WHERE owner = ?
               AND status IN ('queued', 'running')
               AND (
@@ -330,10 +332,15 @@ def count_active_push_jobs_blocking_recipient(owner: str, recipient_email: str) 
                 OR recipient_email = ''
                 OR job_type IN ('contact_batch', 'card_repair')
               )
+            ORDER BY id
             """,
             (owner_key, recipient_key),
-        ).fetchone()
-    return int(row["count"] or 0) if row else 0
+        ).fetchall()
+    return [_push_job_from_row(row) for row in rows]
+
+
+def count_active_push_jobs_blocking_recipient(owner: str, recipient_email: str) -> int:
+    return len(list_active_push_jobs_blocking_recipient(owner, recipient_email))
 
 
 def has_active_job_type(job_type: str) -> bool:

@@ -564,6 +564,43 @@ class RunRecipientCheckTests(unittest.TestCase):
                 p.stop()
         self.assertNotEqual(result.get("reason"), "push_queue_busy")
 
+    def test_busy_reply_names_the_blocking_group_and_progress(self):
+        db.save_app_data(
+            R1,
+            {
+                "sharedGroups": [
+                    {
+                        "owner": OWNER,
+                        "resourceName": RESOURCE,
+                        "name": "MS North - Corinth (McEWEN) (Shared)",
+                        "status": "Shared",
+                        "memberCount": 10,
+                        "actualCount": 9,
+                    }
+                ]
+            },
+        )
+        db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email=R1,
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        patches = self._patches()
+        for p in patches:
+            p.start()
+        try:
+            result = rgc.run_recipient_roster_check(OWNER, R1, apply=True)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertEqual(result["reason"], "push_queue_busy")
+        self.assertEqual(
+            result["busy_details"],
+            ["Importing MS North - Corinth (McEWEN), 9 of 10 cards"],
+        )
+
     def test_fix_refuses_on_short_owner_read(self):
         self.owner_people.pop("people/c2")
         patches = self._patches()

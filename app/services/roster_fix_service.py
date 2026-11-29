@@ -413,6 +413,10 @@ def _fix_share_mappings(report: dict, owner_email: str) -> list[str]:
 def _recipient_has_card_drift(card: dict) -> bool:
     """True when a deep card check found lost-track, missing, duplicate, or foreign cards."""
     counts = card.get("counts") if isinstance(card.get("counts"), dict) else {}
+    # Share can report changes the per-kind counts do not break out (older
+    # saved checks, cross-group duplicates). Still hand those to Share to repair.
+    if int(card.get("changes") or 0) > 0:
+        return True
     return any(
         int(counts.get(key) or 0)
         for key in ("missing", "adopt", "linked_elsewhere", "wrong_card", "not_in_group", "duplicates", "foreign", "split")
@@ -462,7 +466,10 @@ def _fix_recipient(owner_email: str, email: str, index: int = 1, total: int = 1)
         reason = str(result.get("reason") or "")
         if reason == "push_queue_busy":
             busy_waits += 1
+            busy_details = [str(item) for item in (result.get("busy_details") or []) if str(item).strip()]
             if busy_waits > MAX_BUSY_WAITS:
+                if busy_details:
+                    return totals, "Share is still busy for this recipient: " + "; ".join(busy_details)
                 return totals, "Share is still sending other updates"
             busy_count = int(result.get("busy_jobs") or 0)
             wait_text = (
@@ -574,7 +581,12 @@ def _run_fix() -> None:
         final = refresh_share_roster_check(deep=False, deep_emails=card_targets or None)
         remaining = [item for item in final.get("issues") or [] if item.get("kind") != "google_extra"]
         if remaining:
-            _set_state(ok=False, message="The fix finished, but some problems remain. See the list above the button.")
+            blocked = [line for line in lines if "not finished (" in line]
+            message = "The fix finished, but some problems remain. See the list above the button."
+            if blocked:
+                who, _, why = blocked[0].partition(": not finished (")
+                message = f"The fix could not finish for {who}: {why.rstrip(')')}"
+            _set_state(ok=False, message=message)
         else:
             _set_state(ok=True, message="Everything matches now.")
         lines.append(

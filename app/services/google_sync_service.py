@@ -2043,6 +2043,7 @@ def get_google_sync_summary() -> dict:
             "roster_alert_message": str(roster_check.get("message") or ""),
             "roster_alert_lines": list(roster_check.get("lines") or []),
             "roster_issues": list(roster_check.get("issues") or []),
+            "roster_headline": str(roster_check.get("headline") or ""),
             "roster_fixable": bool(roster_check.get("fixable")),
             "roster_google_extra": list(roster_check.get("google_extra_people") or []),
             "roster_checked_at": str(roster_check.get("checked_at") or ""),

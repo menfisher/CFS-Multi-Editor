@@ -38,6 +38,10 @@ SAFE_MAX_CHANGES = 120
 NAME_FIELDS = "names,emailAddresses,phoneNumbers"
 OWNER_CACHE_SECONDS = 300
 MIN_OWNER_READ_RATIO = 0.9
+# Pause between group reads (about 100 a minute, under Google's 120 limit) and
+# how long to wait before retrying a group Google refused with a 429.
+GROUP_READ_GAP_SECONDS = 0.6
+RATE_LIMIT_BACKOFF_SECONDS = (15.0, 30.0)
 MAX_LABELS = 40
 # Google allows about 90 contact reads a minute per user, and CFS waits 120s for a
 # reply. Fix mode paces itself, stops at the budget, and reports partial=True so the
@@ -254,6 +258,35 @@ def describe_plan(
     }
 
 
+def describe_blocking_jobs(jobs: list[dict[str, Any]], recipient: str) -> list[str]:
+    """Plain-English lines for jobs holding up a card fix (group name and progress)."""
+    groups: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in (db.get_app_data(recipient) or {}).get("sharedGroups") or []:
+        groups[(str(item.get("owner") or ""), str(item.get("resourceName") or ""))] = item
+    lines: list[str] = []
+    for job in jobs[:5]:
+        if job.get("job_type") == "full_group":
+            group = groups.get((str(job.get("owner") or ""), str(job.get("resource_name") or "")))
+            if group:
+                name = str(group.get("name") or "a shared group").replace(" (Shared)", "")
+                actual = int(group.get("actualCount") or 0)
+                total = int(group.get("memberCount") or 0)
+                where = f"{name}, {actual} of {total} cards" if total else name
+                state = str(group.get("status") or "")
+                lines.append(
+                    f"Importing {where}"
+                    + (f" ({state})" if state and not state.startswith("Shared") else "")
+                )
+            else:
+                lines.append("Importing a shared group")
+        elif job.get("job_type") == "contact_batch":
+            count = len((job.get("payload") or {}).get("owner_person_ids") or [])
+            lines.append(f"Sending {count} changed contact(s) to every recipient" if count else "Sending changed contacts")
+        else:
+            lines.append(f"Share job: {job.get('job_type')}")
+    return lines
+
+
 def _risky_changes(plan: dict[str, Any]) -> int:
     """Changes that delete, create, or rewrite a card. Relinks only edit mappings."""
     return (
@@ -359,6 +392,26 @@ def _refusal(group: dict[str, str], reason: str, message: str, **extra: Any) -> 
     }
 
 
+def read_with_rate_limit_backoff(action: Callable[[], Any], *, deadline: float) -> Any:
+    """Run a Google read, waiting and retrying when Google answers 429.
+
+    Gives up (re-raising) when the fix's time budget would run out first, so a
+    slow quota window never turns into a request that Cloud Run kills.
+    """
+    for attempt in range(len(RATE_LIMIT_BACKOFF_SECONDS) + 1):
+        try:
+            return action()
+        except Exception as exc:  # noqa: BLE001
+            if not is_rate_limit_error(exc) or attempt >= len(RATE_LIMIT_BACKOFF_SECONDS):
+                raise
+            wait = RATE_LIMIT_BACKOFF_SECONDS[attempt]
+            if time.monotonic() + wait >= deadline:
+                raise
+            logger.info("Google rate limit during roster read; waiting %.0fs", wait)
+            time.sleep(wait)
+    raise RuntimeError("unreachable")
+
+
 def _check_group(
     *,
     owner: str,
@@ -378,12 +431,20 @@ def _check_group(
                 "empty": True, "members": 0, "mapped": 0, "changes": 0}
 
     rows = _recipient_rows(owner, recipient)
-    try:
-        members = [_norm(m) for m in get_group_member_ids(creds, group["group_id"], max_members=2000)]
+
+    def read_group() -> tuple[list[str], dict[str, dict[str, Any]]]:
+        # Google allows 120 group reads a minute per user. A recipient has ~46
+        # groups, so a burst (plus a fix running at the same time) gets 429s.
+        if GROUP_READ_GAP_SECONDS > 0:
+            time.sleep(GROUP_READ_GAP_SECONDS)
+        found = [_norm(m) for m in get_group_member_ids(creds, group["group_id"], max_members=2000)]
         # Check mode only: skip cards an earlier group's plan would already delete.
-        members = [m for m in members if m and m not in pending["deleted"]]
-        cards.load({_norm(r.get("recipient_person_id")) for r in rows} | set(members))
-        owner_people = _load_owner_people(owner, owner_creds, list(mappings))
+        found = [m for m in found if m and m not in pending["deleted"]]
+        cards.load({_norm(r.get("recipient_person_id")) for r in rows} | set(found))
+        return found, _load_owner_people(owner, owner_creds, list(mappings))
+
+    try:
+        members, owner_people = read_with_rate_limit_backoff(read_group, deadline=deadline)
     except Exception as exc:  # noqa: BLE001 - report, never crash the whole recipient
         logger.warning("Roster group read failed for %s %s: %s", recipient, group["name"], exc)
         return _refusal(group, "read_failed", "Could not read this group from Google.", error=str(exc)[:200])
@@ -831,11 +892,14 @@ def run_recipient_roster_check(
         return {**base, "ok": False, "reason": "owner_not_connected",
                 "message": "The owner's Google sign-in is not stored in Share."}
     if apply:
-        busy = db.count_active_push_jobs_blocking_recipient(owner, recipient)
-        if busy:
+        busy_jobs = db.list_active_push_jobs_blocking_recipient(owner, recipient)
+        if busy_jobs:
+            busy = len(busy_jobs)
+            details = describe_blocking_jobs(busy_jobs, recipient)
             return {**base, "ok": False, "reason": "push_queue_busy",
                     "message": f"{busy} Share update job(s) are still running. Try again in a few minutes.",
-                    "busy_jobs": busy}
+                    "busy_jobs": busy,
+                    "busy_details": details}
 
     # Biggest group first: the all-contacts group usually holds the real cards,
     # so smaller meeting groups can reuse them instead of creating copies.

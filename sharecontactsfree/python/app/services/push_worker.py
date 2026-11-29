@@ -275,12 +275,86 @@ def _is_idle_photo_scan(group: dict) -> bool:
     return str(group.get("status") or "").startswith("Photos (0/0)")
 
 
+_TRANSIENT_ERROR_MARKERS = (
+    "timed out",
+    "timeout",
+    "ssl",
+    "eof occurred",
+    "connection reset",
+    "connection aborted",
+    "connection refused",
+    "temporarily unavailable",
+    "broken pipe",
+    "quota exceeded",
+    "rate limit",
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+)
+MAX_TRANSIENT_ERROR_RETRIES = 6
+# After a group makes no progress for this many runs it is parked, not retried forever.
+MAX_NO_PROGRESS_RUNS = 3
+PARKED_RETRY_SECONDS = 6 * 3600
+SNAPSHOT_REFRESH_COOLDOWN_SECONDS = 1800
+
+
+def _is_transient_error_status(status: str) -> bool:
+    lowered = str(status or "").lower()
+    return lowered.startswith("error") and any(
+        marker in lowered for marker in _TRANSIENT_ERROR_MARKERS
+    )
+
+
+def _group_is_short(group: dict) -> bool:
+    member_count = int(group.get("memberCount") or 0)
+    return member_count > 0 and int(group.get("actualCount") or 0) < member_count
+
+
+def _import_is_parked(group: dict) -> bool:
+    """True when recent runs made no progress on this short group.
+
+    A group whose saved snapshot cannot supply the missing card used to be
+    re-queued forever, holding up that recipient's card fix. The card fix
+    creates the missing card itself, so the import step waits and tries again later.
+    """
+    parked_at = float(group.get("importParkedAt") or 0)
+    if parked_at <= 0:
+        return False
+    if int(group.get("importParkedActual") or -1) != int(group.get("actualCount") or 0):
+        return False
+    return (time.time() - parked_at) < PARKED_RETRY_SECONDS
+
+
+def _transient_error_is_retryable(group: dict) -> bool:
+    status = str(group.get("status") or "")
+    if not _is_transient_error_status(status):
+        return False
+    if int(group.get("transientErrorRetries") or 0) >= MAX_TRANSIENT_ERROR_RETRIES:
+        return False
+    if _import_is_parked(group):
+        return False
+    phase = str(group.get("importPhase") or "")
+    return (
+        _group_is_short(group)
+        or bool(list(group.get("retryIndexes") or []))
+        or phase in ("contacts", "photos")
+    )
+
+
 def _group_needs_import_job(group: dict, recipient_email: str) -> bool:
     """True when this group still needs a worker pass (mid-import or one-shot repair)."""
     in_progress_prefixes = ("Importing", "Photos", "Pushing", "Queued")
     status = str(group.get("status") or "")
     phase = str(group.get("importPhase") or "")
-    if status.startswith(("Error", "Ready", "Waiting")):
+    if status.startswith("Error"):
+        # Timeouts, SSL drops and rate limits are Google hiccups, not a verdict.
+        # Retry them a few times instead of leaving the group one card short.
+        if not _transient_error_is_retryable(group):
+            return False
+        return not _jobs_say_owner_group_gone(group, recipient_email)
+    if status.startswith(("Ready", "Waiting")):
         return False
     if _jobs_say_owner_group_gone(group, recipient_email):
         return False
@@ -295,7 +369,7 @@ def _group_needs_import_job(group: dict, recipient_email: str) -> bool:
         member_count = int(group.get("memberCount") or 0)
         actual = int(group.get("actualCount") or 0)
         if member_count > 0 and actual < member_count:
-            return True
+            return not _import_is_parked(group)
         mapped = db.count_sync_mappings_for_share(
             recipient_email,
             str(group.get("owner") or ""),
@@ -923,6 +997,124 @@ def _refresh_staged_then_backfill_photos(
         db.save_app_data(recipient_email, data)
 
 
+def _prepare_group_for_retry(
+    recipient_email: str, owner: str, resource_name: str
+) -> str:
+    """Un-stick a short or errored group before a worker pass. Returns "parked" to stop.
+
+    1. A transient Error (timeout, SSL, rate limit) is cleared so the pass runs.
+    2. A short group whose saved snapshot is smaller than the owner's group gets
+       the snapshot refreshed once (cooldown), so the missing card can be sent.
+       If the owner's group really has fewer people, the stored count is corrected.
+    3. A group that makes no progress for several runs is parked instead of
+       being re-queued forever; a later poll or the card fix handles the rest.
+    """
+    data = db.get_app_data(recipient_email) or {}
+    groups = list(data.get("sharedGroups") or [])
+    target = next(
+        (
+            g
+            for g in groups
+            if g.get("owner") == owner and g.get("resourceName") == resource_name
+        ),
+        None,
+    )
+    if target is None:
+        return ""
+    changed = False
+    status = str(target.get("status") or "")
+    if _is_transient_error_status(status):
+        target["transientErrorRetries"] = int(target.get("transientErrorRetries") or 0) + 1
+        cursor = int(target.get("importCursor") or 0)
+        total = int(target.get("memberCount") or 0)
+        phase = str(target.get("importPhase") or "")
+        if phase == "photos":
+            target["status"] = f"Photos ({int(target.get('photoDoneCount') or 0)}/{int(target.get('photoTargetCount') or 0)})"
+        elif phase == "contacts" and total > 0:
+            target["status"] = f"Importing ({cursor}/{total})"
+        else:
+            target["status"] = "Shared"
+            target["importPhase"] = "done"
+        target["pushStatus"] = target["status"]
+        changed = True
+
+    # Only a finished-looking group can be "stuck short". A first import that is
+    # still working through its contacts is slow, not stuck.
+    settled = str(target.get("status") or "").startswith("Shared") or str(
+        target.get("importPhase") or ""
+    ) == "done"
+    if _group_is_short(target) and settled:
+        actual = int(target.get("actualCount") or 0)
+        if int(target.get("lastRunActual") if target.get("lastRunActual") is not None else -1) == actual:
+            target["noProgressRuns"] = int(target.get("noProgressRuns") or 0) + 1
+        else:
+            target["noProgressRuns"] = 0
+        target["lastRunActual"] = actual
+        changed = True
+
+        share_id = str(target.get("shareId") or "").strip()
+        staged = len(db.read_shared_contacts(share_id)) if share_id else 0
+        last_refresh = float(target.get("snapshotRefreshedAt") or 0)
+        if (
+            share_id
+            and staged < int(target.get("memberCount") or 0)
+            and time.time() - last_refresh > SNAPSHOT_REFRESH_COOLDOWN_SECONDS
+        ):
+            target["snapshotRefreshedAt"] = time.time()
+            try:
+                from .app_data import refresh_staged_shared_contacts
+
+                refreshed = refresh_staged_shared_contacts(
+                    owner,
+                    resource_name,
+                    share_id,
+                    group_name=str(target.get("name") or ""),
+                    require_complete=True,
+                )
+            except Exception:  # noqa: BLE001 - a Google hiccup must not fail the job
+                logger.exception("Snapshot refresh failed for %s %s", recipient_email, resource_name)
+                refreshed = 0
+            if refreshed > 0:
+                logger.info(
+                    "Refreshed snapshot for %s %s: %s contact(s) (was %s, expected %s)",
+                    recipient_email,
+                    resource_name,
+                    refreshed,
+                    staged,
+                    target.get("memberCount"),
+                )
+                target["memberCount"] = refreshed
+                target["noProgressRuns"] = 0
+
+        if int(target.get("noProgressRuns") or 0) >= MAX_NO_PROGRESS_RUNS and _group_is_short(target):
+            target["importParkedAt"] = time.time()
+            target["importParkedActual"] = int(target.get("actualCount") or 0)
+            target["noProgressRuns"] = 0
+            data["sharedGroups"] = groups
+            db.save_app_data(recipient_email, data)
+            logger.warning(
+                "Parked import for %s %s: %s of %s cards, no progress",
+                recipient_email,
+                resource_name,
+                target.get("actualCount"),
+                target.get("memberCount"),
+            )
+            return "parked"
+    elif not _group_is_short(target) and (
+        target.get("noProgressRuns")
+        or target.get("transientErrorRetries")
+        or target.get("importParkedAt")
+    ):
+        for key in ("noProgressRuns", "transientErrorRetries", "importParkedAt", "importParkedActual", "lastRunActual"):
+            target.pop(key, None)
+        changed = True
+
+    if changed:
+        data["sharedGroups"] = groups
+        db.save_app_data(recipient_email, data)
+    return ""
+
+
 def _run_full_group_job(
     job: dict[str, Any], wall_seconds_limit: float | None = None
 ) -> dict[str, Any]:
@@ -965,6 +1157,10 @@ def _run_full_group_job(
             recipient_email, owner, resource_name, "Waiting for recipient to connect"
         )
         return {"job_id": job_id, "status": "error", "reason": "not_connected"}
+
+    if _prepare_group_for_retry(recipient_email, owner, resource_name) == "parked":
+        db.update_push_job(job_id, status="done", last_error="")
+        return {"job_id": job_id, "status": "done", "reason": "no_progress_parked"}
 
     _mark_recipient_push_running(recipient_email, owner, resource_name)
 

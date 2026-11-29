@@ -119,9 +119,37 @@ class RosterReportTests(unittest.TestCase):
         report = self._report(cards=cards)
         self.assertTrue(report["mismatch"])
         text = " ".join(item["text"] for item in report["issues"])
-        self.assertIn("across groups", text)
+        self.assertIn("two cards for the same person", text)
         self.assertIn("Bible, Keith", text)
+        self.assertEqual(
+            report["headline"], "Share has duplicate cards for a@gmail.com."
+        )
         self.assertTrue(fix._recipient_has_card_drift(cards["recipients"]["a@gmail.com"]))
+
+    def test_clean_report_has_no_headline(self) -> None:
+        self.assertEqual(self._report()["headline"], "")
+
+    def test_headline_names_the_real_problem(self) -> None:
+        report = self._report(drive={1, 9}, google=[{"id": "people/c1", "name": "Burns, Chad"}])
+        self.assertIn("Google Drive is out of step with CFS", report["headline"])
+        self.assertIn("owner's Google account is missing contacts", report["headline"])
+
+    def test_busy_message_names_the_blocking_group(self) -> None:
+        reply = {"ok": False, "reason": "push_queue_busy", "busy_jobs": 1,
+                 "busy_details": ["Importing MS North - Corinth (McEWEN), 9 of 10 cards"]}
+        with patch.object(fix, "fix_share_recipient_cards", return_value=reply), patch.object(
+            fix, "_sleep"
+        ), patch.object(fix, "_recipient_progress"):
+            totals, problem = fix._fix_recipient("owner@gmail.com", "emmy@gmail.com")
+        self.assertIn("Corinth", problem)
+        self.assertIn("9 of 10", problem)
+
+    def test_unbroken_out_changes_are_still_sent_to_share_to_repair(self) -> None:
+        reply = _card_reply()
+        reply["changes"] = 2
+        card = condense_card_check(reply)
+        self.assertTrue(fix._recipient_has_card_drift(card))
+        self.assertFalse(fix._recipient_has_card_drift(condense_card_check(_card_reply())))
 
     def test_unnamed_card_changes_still_produce_an_issue(self) -> None:
         reply = _card_reply()
@@ -435,8 +463,8 @@ class RosterFixRunnerTests(unittest.TestCase):
             ],
             "share_cards": {
                 "recipients": {
-                    "philip@gmail.com": {"ok": False, "changes": 4, "clean": False},
-                    "other@gmail.com": {"ok": False, "changes": 2, "clean": False},
+                    "philip@gmail.com": {"ok": True, "changes": 0, "clean": True},
+                    "other@gmail.com": {"ok": True, "changes": 0, "clean": True},
                 }
             },
             "drive_missing_ids": [],

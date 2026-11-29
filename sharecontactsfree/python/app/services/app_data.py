@@ -1127,8 +1127,13 @@ def refresh_staged_shared_contacts(
     resource_name: str,
     share_id: str,
     group_name: str = "",
+    require_complete: bool = False,
 ) -> int:
-    """Rewrite staged shared_contacts for one share from live owner Google Contacts."""
+    """Rewrite staged shared_contacts for one share from live owner Google Contacts.
+
+    require_complete refuses to overwrite the snapshot when Google returned fewer
+    people than the group lists, so a short read cannot shrink a good snapshot.
+    """
     owner = db.normalize_email(owner_email)
     resource = str(resource_name or "").strip()
     share_key = str(share_id or "").strip()
@@ -1141,6 +1146,8 @@ def refresh_staged_shared_contacts(
     members_by_id = get_people_batch(creds, member_ids)
     members_data = [members_by_id[m] for m in member_ids if m in members_by_id]
     if not members_data:
+        return 0
+    if require_complete and len(members_data) < len(member_ids):
         return 0
     label = str(group_name or "").strip() or resource
     db.delete_shared_contacts(share_key)

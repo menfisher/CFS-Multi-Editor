@@ -196,7 +196,7 @@
       {% set roster_can_fix = (not google_sync.state.multi_editor_enabled or google_sync.state.editor_mode == "edit") and google_sync.account.status == "connected" %}
       <section class="panel google-sync-banner google-sync-banner-warn" id="contacts-roster-mismatch">
         {% if google_sync.state.roster_issues %}
-          <div><strong>The contact lists do not all match.</strong></div>
+          <div><strong>{{ google_sync.state.roster_headline or "The contact lists do not all match." }}</strong></div>
           <ul class="roster-issue-list">
             {% for issue in google_sync.state.roster_issues %}
               <li>{{ issue.text }}</li>
