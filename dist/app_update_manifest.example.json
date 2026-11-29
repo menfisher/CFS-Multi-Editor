@@ -1,22 +1,22 @@
 {
   "format": "contactsfreeshare.app_update.v1",
-  "latest_version": "1.263",
+  "latest_version": "1.264",
   "edition": "multi-editor",
   "release_date": "2026-11-29",
   "notes": "Describe what changed in this release.",
   "packages": {
     "mac": {
       "label": "Mac",
-      "filename": "ContactsFreeShare-MultiEditor-1.263-mac.zip",
-      "download_url": "ContactsFreeShare-MultiEditor-1.263-mac.zip",
+      "filename": "ContactsFreeShare-MultiEditor-1.264-mac.zip",
+      "download_url": "ContactsFreeShare-MultiEditor-1.264-mac.zip",
       "file_id": "",
       "mime_type": "application/zip"
     }
 ,
     "windows": {
       "label": "Windows",
-      "filename": "ContactsFreeShare-MultiEditor-1.263-windows.zip",
-      "download_url": "ContactsFreeShare-MultiEditor-1.263-windows.zip",
+      "filename": "ContactsFreeShare-MultiEditor-1.264-windows.zip",
+      "download_url": "ContactsFreeShare-MultiEditor-1.264-windows.zip",
       "file_id": "",
       "mime_type": "application/zip"
     }

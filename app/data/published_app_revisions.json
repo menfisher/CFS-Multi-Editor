@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.263",
+      "version": "1.264",
       "date_display": "11/29/2026",
+      "description": "Fix automatically now repairs Share cards it lost track of, starts right away, and keeps renumbered contacts like Bible and Scarborough."
+    },
+    {
+      "date_display": "11/29/2026",
+      "version": "1.263",
       "description": "Drive no longer deletes contacts that CFS already has under new IDs (the Bible/Scarborough loop). Phone syncs no longer drop Drive cards they never had. Unchanged photos are not re-uploaded; adding a child no longer blanks a photo. Mobile editors can open contacts while Google sign-in finishes."
     },
     {
