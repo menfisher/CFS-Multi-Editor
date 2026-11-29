@@ -656,10 +656,49 @@ def _run_job_with_watchdog(
     return holder.get("outcome") or {"job_id": job_id, "status": "done"}
 
 
+def retire_finished_queued_jobs() -> int:
+    """Mark queued full-group jobs done when their group has nothing left to do.
+
+    The queue runs one job at a time. Leftover resume jobs for groups that are
+    already Shared used to wait behind real work (and block roster card fixes)
+    until they reached the front. They need no Google calls, so close them now.
+    """
+    retired = 0
+    for job in db.list_queued_push_jobs("full_group"):
+        owner = job["owner"]
+        resource_name = job["resource_name"]
+        recipient_email = job["recipient_email"]
+        data = db.get_app_data(recipient_email) or {}
+        matched = None
+        for group in data.get("sharedGroups") or []:
+            if group.get("owner") == owner and group.get("resourceName") == resource_name:
+                matched = group
+                break
+        if matched is None:
+            continue
+        try:
+            needs_job = _group_needs_import_job(matched, recipient_email)
+        except Exception:  # noqa: BLE001 - never block the queue on a check
+            logger.exception("Could not check queued job %s", job.get("id"))
+            continue
+        if needs_job:
+            continue
+        _sync_recipient_push_status_from_group(recipient_email, owner, resource_name)
+        db.update_push_job(int(job["id"]), status="done", last_error="")
+        retired += 1
+    if retired:
+        logger.info("Retired %s queued push job(s) with nothing left to do", retired)
+    return retired
+
+
 def run_pending_jobs(
     max_jobs: int = 1, wall_seconds: float | None = None
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    try:
+        retire_finished_queued_jobs()
+    except Exception:  # noqa: BLE001
+        logger.exception("Failed retiring finished push jobs")
     for job in db.claim_push_jobs(max_jobs):
         results.append(_run_job_with_watchdog(job, wall_seconds))
     return results

@@ -99,6 +99,80 @@ class ImportTimeBudgetTests(unittest.TestCase):
         self.assertEqual(int(claimed[0]["id"]), newest)
         self.assertNotEqual(int(claimed[0]["id"]), leftover)
 
+    def test_oldest_leftover_is_claimed_before_newer_leftover(self) -> None:
+        oldest = db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email="charliekerr.inbox@gmail.com",
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        newer = db.enqueue_push_job(
+            owner=OWNER,
+            resource_name="contactGroups/g2",
+            recipient_email="emmynelson1970@gmail.com",
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        claimed = db.claim_push_jobs(1)
+        self.assertEqual(int(claimed[0]["id"]), oldest)
+        self.assertNotEqual(int(claimed[0]["id"]), newer)
+
+    def test_finished_leftover_job_is_retired_without_running(self) -> None:
+        db.save_app_data(
+            "bklerwick@gmail.com",
+            {
+                "sharedGroups": [
+                    {
+                        "owner": OWNER,
+                        "resourceName": RESOURCE,
+                        "recipientEmail": "bklerwick@gmail.com",
+                        "status": "Shared",
+                        "importPhase": "done",
+                    }
+                ]
+            },
+        )
+        job_id = db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email="bklerwick@gmail.com",
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        with patch.object(push_worker, "_group_needs_import_job", return_value=False):
+            retired = push_worker.retire_finished_queued_jobs()
+        self.assertEqual(retired, 1)
+        self.assertEqual(db.get_push_job(job_id)["status"], "done")
+        self.assertEqual(db.count_active_push_jobs_for_owner(OWNER), 0)
+
+    def test_unfinished_leftover_job_stays_queued(self) -> None:
+        db.save_app_data(
+            "charliekerr.inbox@gmail.com",
+            {
+                "sharedGroups": [
+                    {
+                        "owner": OWNER,
+                        "resourceName": RESOURCE,
+                        "recipientEmail": "charliekerr.inbox@gmail.com",
+                        "status": "Photos (180/462)",
+                        "importPhase": "photos",
+                    }
+                ]
+            },
+        )
+        job_id = db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email="charliekerr.inbox@gmail.com",
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        with patch.object(push_worker, "_group_needs_import_job", return_value=True):
+            retired = push_worker.retire_finished_queued_jobs()
+        self.assertEqual(retired, 0)
+        self.assertEqual(db.get_push_job(job_id)["status"], "queued")
+
     def test_shared_stale_photo_counter_is_not_resumed(self) -> None:
         db.save_app_data(
             RECIPIENT,

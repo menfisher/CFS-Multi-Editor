@@ -205,7 +205,18 @@ def condense_card_check(result: dict | None) -> dict:
         "duplicates": 0,
         "foreign": 0,
     }
-    names: dict[str, list[str]] = {key: [] for key in ("missing", "duplicates", "wrong_card", "foreign")}
+    names: dict[str, list[str]] = {
+        key: []
+        for key in (
+            "missing",
+            "adopt",
+            "linked_elsewhere",
+            "wrong_card",
+            "not_in_group",
+            "duplicates",
+            "foreign",
+        )
+    }
     problem_groups = 0
     for group in result.get("groups") or []:
         if not isinstance(group, dict):
@@ -345,7 +356,16 @@ def build_roster_issues(
                 + counts["not_in_group"]
             )
             if stale:
-                parts.append(f"has {_plural(stale, 'card')} that Share has lost track of")
+                stale_names = []
+                for key in ("adopt", "linked_elsewhere", "wrong_card", "not_in_group"):
+                    for label in names.get(key) or []:
+                        if label not in stale_names:
+                            stale_names.append(label)
+                label = _sample_labels(stale_names, 6)
+                parts.append(
+                    f"has {_plural(stale, 'card')} that Share has lost track of"
+                    + (f" ({label})" if label else "")
+                )
             if counts["foreign"]:
                 parts.append(f"has {_plural(counts['foreign'], 'unrecognized card')} in the shared group")
         if parts:
@@ -547,10 +567,16 @@ def _deep_check_is_stale(share_cards: object) -> bool:
     return age > DEEP_CHECK_MAX_AGE_SECONDS
 
 
-def refresh_share_roster_check(*, deep: bool | None = None, progress=None) -> dict:
+def refresh_share_roster_check(
+    *,
+    deep: bool | None = None,
+    progress=None,
+    deep_emails: list[str] | None = None,
+) -> dict:
     """Fast check first (saved right away), then the slower real-card check when due.
 
-    deep=True forces the card check, deep=False skips it, None runs it every 12 hours.
+    deep=True forces the card check for every recipient, deep=False skips it,
+    None runs it every 12 hours. deep_emails rechecks only those recipients.
     """
     def _tick(text: str) -> None:
         if progress:
@@ -600,9 +626,19 @@ def refresh_share_roster_check(*, deep: bool | None = None, progress=None) -> di
                     }
 
     previous_cards = _load_saved_report().get("share_cards")
-    run_deep = bool(account_email and recipient_maps) and (
+    wanted_emails = [
+        str(email or "").strip().lower()
+        for email in (deep_emails or [])
+        if str(email or "").strip()
+    ]
+    if wanted_emails:
+        run_deep_emails = wanted_emails
+    elif bool(account_email and recipient_maps) and (
         _deep_check_is_stale(previous_cards) if deep is None else bool(deep)
-    )
+    ):
+        run_deep_emails = sorted(recipient_maps or {})
+    else:
+        run_deep_emails = []
 
     def _build(cards: dict | None) -> dict:
         return build_roster_report(
@@ -616,8 +652,18 @@ def refresh_share_roster_check(*, deep: bool | None = None, progress=None) -> di
 
     report = _build(previous_cards if isinstance(previous_cards, dict) else None)
     _save_report(report)
-    if run_deep:
-        cards = run_share_card_checks(account_email, sorted(recipient_maps or {}))
+    if account_email and run_deep_emails:
+        _tick("Share cards")
+        fresh = run_share_card_checks(account_email, run_deep_emails)
+        recipients = {}
+        if isinstance(previous_cards, dict):
+            recipients.update((previous_cards.get("recipients") or {}) if isinstance(previous_cards.get("recipients"), dict) else {})
+        recipients.update(fresh.get("recipients") or {})
+        cards = {
+            "checked_at": fresh.get("checked_at") or _now_text(),
+            "checked_epoch": fresh.get("checked_epoch") or time.time(),
+            "recipients": recipients,
+        }
         report = _build(cards)
         _save_report(report)
     return report

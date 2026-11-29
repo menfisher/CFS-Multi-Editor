@@ -544,6 +544,26 @@ class RunRecipientCheckTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason"], "push_queue_busy")
 
+    def test_fix_does_not_wait_on_another_recipient_full_group_job(self):
+        db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email="other@example.com",
+            job_type="full_group",
+            payload={"resume": True},
+        )
+        patches = self._patches() + [
+            patch.object(rgc, "delete_contact", lambda c, rid: True)
+        ]
+        for p in patches:
+            p.start()
+        try:
+            result = rgc.run_recipient_roster_check(OWNER, R1, apply=True)
+        finally:
+            for p in patches:
+                p.stop()
+        self.assertNotEqual(result.get("reason"), "push_queue_busy")
+
     def test_fix_refuses_on_short_owner_read(self):
         self.owner_people.pop("people/c2")
         patches = self._patches()

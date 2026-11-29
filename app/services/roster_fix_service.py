@@ -6,10 +6,12 @@ Runs in a background thread for whichever Editor holds the Editor lock. Order:
 2. Re-run the quick roster check so every step works from fresh ids.
 3. Fix Google Drive (remove deleted contacts, add missing ones).
 4. Re-create CFS contacts that are missing from the owner's Google account.
-5. Tell Share about the known missing and extra contact ids (one targeted call).
-6. Do not download a recipient's whole shared group. That path is too slow when
-   the banner already named the contacts.
-7. Re-check the id lists and write one Edit List entry.
+5. Tell Share about the known missing, extra, and lost-track contact ids (one
+   targeted call).
+6. If a recipient still has lost-track cards, fix only that recipient. Do not
+   download every recipient's shared group.
+7. Re-check the id lists (and only the recipients that were card-fixed) and
+   write one Edit List entry.
 
 Owner-Google contacts that CFS does not have are never changed here. The banner
 asks the Editor to Import or Delete each one (see import_google_extras and
@@ -56,7 +58,7 @@ _LOGGER = logging.getLogger(__name__)
 
 MAX_FIX_ROUNDS = 8
 MAX_BUSY_WAITS = 20
-BUSY_WAIT_SECONDS = 30.0
+BUSY_WAIT_SECONDS = 3.0
 PARTIAL_WAIT_SECONDS = 20.0
 IMPORT_CHUNK = 50
 
@@ -317,17 +319,27 @@ def _fix_google_missing(report: dict) -> list[str]:
     return [f"Owner Google: re-added {int(created or len(ids))} contact(s) that were missing"]
 
 
-def _missing_card_labels(report: dict) -> list[str]:
+_LOST_TRACK_NAME_KEYS = ("adopt", "linked_elsewhere", "wrong_card", "not_in_group")
+_SHARE_CARD_NAME_KEYS = ("missing",) + _LOST_TRACK_NAME_KEYS
+
+
+def _share_card_labels(report: dict, keys: tuple[str, ...] = _SHARE_CARD_NAME_KEYS) -> list[str]:
     labels: list[str] = []
     cards = ((report.get("share_cards") or {}).get("recipients") or {}) if isinstance(report.get("share_cards"), dict) else {}
     for card in cards.values():
         if not isinstance(card, dict):
             continue
-        for label in (card.get("names") or {}).get("missing") or []:
-            text = str(label or "").strip()
-            if text:
-                labels.append(text)
+        names = card.get("names") or {}
+        for key in keys:
+            for label in names.get(key) or []:
+                text = str(label or "").strip()
+                if text:
+                    labels.append(text)
     return list(dict.fromkeys(labels))
+
+
+def _missing_card_labels(report: dict) -> list[str]:
+    return _share_card_labels(report, _SHARE_CARD_NAME_KEYS)
 
 
 def _drop_missing_card_names_from_saved_report(labels: list[str]) -> None:
@@ -357,7 +369,7 @@ def _drop_missing_card_names_from_saved_report(labels: list[str]) -> None:
 
 
 def _google_ids_for_missing_card_names(report: dict) -> list[str]:
-    """Owner Google ids for names a prior card check said need a real recipient card."""
+    """Owner Google ids for names a prior card check said need a Share repair."""
     labels = _missing_card_labels(report)
     if not labels:
         return []
@@ -398,18 +410,34 @@ def _fix_share_mappings(report: dict, owner_email: str) -> list[str]:
     return [f"Share: asked to update {len(ids)} contact(s) that were missing or out of date"]
 
 
+def _recipient_has_card_drift(card: dict) -> bool:
+    """True when a deep card check found lost-track, missing, duplicate, or foreign cards."""
+    counts = card.get("counts") if isinstance(card.get("counts"), dict) else {}
+    return any(
+        int(counts.get(key) or 0)
+        for key in ("missing", "adopt", "linked_elsewhere", "wrong_card", "not_in_group", "duplicates", "foreign")
+    )
+
+
 def _recipient_targets(report: dict) -> list[str]:
     """Recipients whose real Google cards already showed drift.
 
     Known missing/extra mapping ids are sent in `_fix_share_mappings`. A mapping
-    mismatch is not a reason to download that recipient's whole shared group.
+    mismatch alone is not a reason to download that recipient's shared group.
+    Lost-track cards (gone, wrong, or not in the group) still need a card fix.
     """
     cards = ((report.get("share_cards") or {}).get("recipients") or {}) if isinstance(report.get("share_cards"), dict) else {}
     targets: list[str] = []
-    for item in report.get("recipients") or []:
-        email = item["email"]
+    seen: set[str] = set()
+    for item in list(report.get("recipients") or []) + [
+        {"email": email} for email in cards
+    ]:
+        email = str((item or {}).get("email") or "").strip().lower()
+        if not email or email in seen:
+            continue
+        seen.add(email)
         card = cards.get(email)
-        if isinstance(card, dict) and (card.get("changes") or not card.get("ok")):
+        if isinstance(card, dict) and _recipient_has_card_drift(card):
             targets.append(email)
     return targets
 
@@ -436,14 +464,20 @@ def _fix_recipient(owner_email: str, email: str, index: int = 1, total: int = 1)
             busy_waits += 1
             if busy_waits > MAX_BUSY_WAITS:
                 return totals, "Share is still sending other updates"
-            _recipient_progress(email, index, total, "waiting for Share to finish sending", totals)
+            busy_count = int(result.get("busy_jobs") or 0)
+            wait_text = (
+                f"waiting for {busy_count} Share send(s) to finish"
+                if busy_count
+                else "waiting for Share to finish sending"
+            )
+            _recipient_progress(email, index, total, wait_text, totals)
 
-            def tick(left: int) -> None:
+            def tick(left: int, label: str = wait_text) -> None:
                 _recipient_progress(
                     email,
                     index,
                     total,
-                    f"waiting for Share to finish sending ({left}s)",
+                    f"{label} ({left}s)",
                     totals,
                 )
 
@@ -529,10 +563,15 @@ def _run_fix() -> None:
         if lines:
             _step("Re-checking after the Drive and Google changes")
             report = refresh_share_roster_check(deep=False)
+        card_targets = _recipient_targets(report)
+        if card_targets:
+            # Repair known lost-track cards first. A mapping sync enqueues a Share
+            # push job, and Share then refuses the card fix until that job ends.
+            lines += _fix_share_cards(report, owner_email)
         lines += _fix_share_mappings(report, owner_email)
 
         _step("Final check")
-        final = refresh_share_roster_check(deep=False)
+        final = refresh_share_roster_check(deep=False, deep_emails=card_targets or None)
         remaining = [item for item in final.get("issues") or [] if item.get("kind") != "google_extra"]
         if remaining:
             _set_state(ok=False, message="The fix finished, but some problems remain. See the list above the button.")

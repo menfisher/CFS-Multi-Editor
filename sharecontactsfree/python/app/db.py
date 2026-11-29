@@ -311,6 +311,31 @@ def count_active_push_jobs_for_owner(owner: str) -> int:
     return int(row["count"] or 0) if row else 0
 
 
+def count_active_push_jobs_blocking_recipient(owner: str, recipient_email: str) -> int:
+    """Jobs that would race a card fix for this recipient.
+
+    Owner-wide batches (empty recipient_email) touch every copy. Another
+    recipient's leftover full-group import does not, so it must not block.
+    """
+    owner_key = normalize_email(owner)
+    recipient_key = normalize_email(recipient_email)
+    with connect() as conn:
+        row = conn.execute(
+            """
+            SELECT COUNT(*) AS count FROM share_push_jobs
+            WHERE owner = ?
+              AND status IN ('queued', 'running')
+              AND (
+                recipient_email = ?
+                OR recipient_email = ''
+                OR job_type IN ('contact_batch', 'card_repair')
+              )
+            """,
+            (owner_key, recipient_key),
+        ).fetchone()
+    return int(row["count"] or 0) if row else 0
+
+
 def has_active_job_type(job_type: str) -> bool:
     with connect() as conn:
         row = conn.execute(
@@ -1118,6 +1143,29 @@ def reclaim_stale_push_jobs(stale_seconds: int = 90) -> int:
         return int(cur.rowcount)
 
 
+def list_queued_push_jobs(job_type: str = "") -> list[dict[str, Any]]:
+    """Queued jobs, oldest first. Used to retire jobs with nothing left to do."""
+    with connect() as conn:
+        if job_type:
+            rows = conn.execute(
+                """
+                SELECT * FROM share_push_jobs
+                WHERE status = 'queued' AND job_type = ?
+                ORDER BY created_at ASC, id ASC
+                """,
+                (job_type,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM share_push_jobs
+                WHERE status = 'queued'
+                ORDER BY created_at ASC, id ASC
+                """
+            ).fetchall()
+    return [_push_job_from_row(row) for row in rows]
+
+
 def claim_push_jobs(limit: int = 1) -> list[dict[str, Any]]:
     reclaim_stale_push_jobs()
     now = _now()
@@ -1125,11 +1173,14 @@ def claim_push_jobs(limit: int = 1) -> list[dict[str, Any]]:
     priority_email = str(os.getenv("SHARE_JOB_PRIORITY_EMAIL", "") or "").strip().lower()
     with connect() as conn:
         # Newest real imports first. Resume/orphan leftovers (Emmy Fosters
-        # scan, already-Shared groups) must not block a live Photos pass.
+        # scan, already-Shared groups) must not block a live Photos pass, but
+        # they run oldest first so the longest-waiting one is never starved.
         order_sql = """
                 ORDER BY CASE WHEN lower(recipient_email) = ? THEN 0 ELSE 1 END,
                          CASE WHEN COALESCE(json_extract(payload_json, '$.resume'), 0) = 1
                               THEN 1 ELSE 0 END,
+                         CASE WHEN COALESCE(json_extract(payload_json, '$.resume'), 0) = 1
+                              THEN created_at END ASC,
                          created_at DESC, id DESC
         """
         if priority_email:

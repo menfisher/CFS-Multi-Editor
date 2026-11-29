@@ -831,7 +831,7 @@ def run_recipient_roster_check(
         return {**base, "ok": False, "reason": "owner_not_connected",
                 "message": "The owner's Google sign-in is not stored in Share."}
     if apply:
-        busy = db.count_active_push_jobs_for_owner(owner)
+        busy = db.count_active_push_jobs_blocking_recipient(owner, recipient)
         if busy:
             return {**base, "ok": False, "reason": "push_queue_busy",
                     "message": f"{busy} Share update job(s) are still running. Try again in a few minutes.",

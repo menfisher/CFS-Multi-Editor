@@ -99,6 +99,17 @@ class RosterReportTests(unittest.TestCase):
         self.assertEqual(condensed["changes"], 3)
         self.assertFalse(condensed["clean"])
 
+    def test_lost_track_cards_include_names(self) -> None:
+        reply = _card_reply(adopt=1, not_in_group=1)
+        reply["groups"][0]["adopt"] = ["Bible, Keith"]
+        reply["groups"][0]["not_in_group"] = ["Scarborough, Matt"]
+        cards = {"recipients": {"a@gmail.com": condense_card_check(reply)}}
+        report = self._report(cards=cards)
+        text = " ".join(item["text"] for item in report["issues"])
+        self.assertIn("lost track", text)
+        self.assertIn("Bible, Keith", text)
+        self.assertIn("Scarborough, Matt", text)
+
 
 class RosterFixRunnerTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -259,6 +270,7 @@ class RosterFixRunnerTests(unittest.TestCase):
         self.assertEqual(problem, "")
         self.assertEqual(call.call_count, 2)
         sleeper.assert_called_once()
+        self.assertEqual(sleeper.call_args.args[0], 3.0)
 
     def test_fix_recipient_reports_refusal(self) -> None:
         reply = {
@@ -359,6 +371,36 @@ class RosterFixRunnerTests(unittest.TestCase):
         sync.assert_called_once_with("owner@gmail.com", ["people/marsha"])
         self.assertEqual(len(lines), 1)
 
+    def test_share_mapping_sync_includes_lost_track_card_names(self) -> None:
+        from app.database import get_connection
+
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO contacts (family_name, given_name, google_contact_id)
+                VALUES ('Bible', 'Keith', 'people/keith'),
+                       ('Scarborough', 'Matt', 'people/matt')
+                """
+            )
+            conn.commit()
+        report = {
+            "recipients": [{"missing_person_ids": [], "extra_person_ids": []}],
+            "share_cards": {
+                "recipients": {
+                    "slseidlitz@gmail.com": {
+                        "names": {
+                            "adopt": ["Bible, Keith"],
+                            "not_in_group": ["Scarborough, Matt"],
+                        }
+                    },
+                }
+            },
+        }
+        with patch.object(fix, "sync_share_app_contact_changes", return_value={"ok": True}) as sync:
+            lines = fix._fix_share_mappings(report, "owner@gmail.com")
+        sync.assert_called_once_with("owner@gmail.com", ["people/keith", "people/matt"])
+        self.assertEqual(len(lines), 1)
+
     def test_run_fix_does_not_scan_whole_group_for_known_mapping_ids(self) -> None:
         report = {
             "recipients": [
@@ -393,6 +435,105 @@ class RosterFixRunnerTests(unittest.TestCase):
         cards.assert_not_called()
         self.assertTrue(refresh.call_args_list)
         self.assertTrue(all(call.kwargs.get("deep") is False for call in refresh.call_args_list))
+
+    def test_run_fix_repairs_lost_track_cards_for_that_recipient(self) -> None:
+        report = {
+            "recipients": [
+                {
+                    "email": "slseidlitz@gmail.com",
+                    "missing": [],
+                    "extra_count": 0,
+                    "missing_person_ids": [],
+                    "extra_person_ids": [],
+                }
+            ],
+            "share_cards": {
+                "recipients": {
+                    "slseidlitz@gmail.com": {
+                        "ok": True,
+                        "changes": 2,
+                        "clean": False,
+                        "counts": {
+                            "missing": 0,
+                            "adopt": 1,
+                            "linked_elsewhere": 0,
+                            "wrong_card": 0,
+                            "not_in_group": 1,
+                            "duplicates": 0,
+                            "foreign": 0,
+                        },
+                        "names": {
+                            "adopt": ["Bible, Keith"],
+                            "not_in_group": ["Scarborough, Matt"],
+                        },
+                    }
+                }
+            },
+            "drive_missing_ids": [],
+            "drive_extra_ids": [],
+            "google_missing_ids": [],
+            "issues": [{"kind": "recipient", "fixable": True}],
+        }
+        with patch.object(fix, "_get_valid_access_token", return_value=("tok", "owner@gmail.com")), patch.object(
+            fix, "sync_shared_data_from_google_drive"
+        ), patch.object(fix, "refresh_share_roster_check", return_value=report) as refresh, patch.object(
+            fix, "sync_share_app_contact_changes", return_value={"ok": True}
+        ), patch.object(
+            fix, "fix_share_recipient_cards", return_value={"ok": True, "clean": True, "groups": []}
+        ) as cards, patch.object(fix, "_log_to_edit_list"):
+            fix._run_fix()
+        cards.assert_called_once_with("owner@gmail.com", "slseidlitz@gmail.com")
+        self.assertTrue(any(call.kwargs.get("deep_emails") == ["slseidlitz@gmail.com"] for call in refresh.call_args_list))
+
+    def test_run_fix_repairs_lost_track_cards_before_queuing_a_share_send(self) -> None:
+        report = {
+            "recipients": [
+                {
+                    "email": "slseidlitz@gmail.com",
+                    "missing": [],
+                    "extra_count": 0,
+                    "missing_person_ids": [],
+                    "extra_person_ids": [],
+                }
+            ],
+            "share_cards": {
+                "recipients": {
+                    "slseidlitz@gmail.com": {
+                        "ok": True,
+                        "changes": 2,
+                        "clean": False,
+                        "counts": {
+                            "missing": 0,
+                            "adopt": 2,
+                            "linked_elsewhere": 0,
+                            "wrong_card": 0,
+                            "not_in_group": 0,
+                            "duplicates": 0,
+                            "foreign": 0,
+                        },
+                        "names": {"adopt": ["Bible, Keith", "Scarborough, Matt"]},
+                    }
+                }
+            },
+            "drive_missing_ids": [],
+            "drive_extra_ids": [],
+            "google_missing_ids": [],
+            "issues": [],
+        }
+        order: list[str] = []
+        with patch.object(fix, "_get_valid_access_token", return_value=("tok", "owner@gmail.com")), patch.object(
+            fix, "sync_shared_data_from_google_drive"
+        ), patch.object(fix, "refresh_share_roster_check", return_value=report), patch.object(
+            fix,
+            "fix_share_recipient_cards",
+            side_effect=lambda *a, **k: order.append("cards") or {"ok": True, "clean": True, "groups": []},
+        ), patch.object(
+            fix,
+            "sync_share_app_contact_changes",
+            side_effect=lambda *a, **k: order.append("sync") or {"ok": True},
+        ), patch.object(fix, "_log_to_edit_list"):
+            fix._run_fix()
+        self.assertEqual(order[0], "cards")
 
     def test_google_extra_actions_need_editor_lock(self) -> None:
         with patch.object(fix, "is_editing_allowed", return_value=False):
