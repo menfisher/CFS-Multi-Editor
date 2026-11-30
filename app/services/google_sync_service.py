@@ -5088,6 +5088,16 @@ def _shared_assignment_options_payload(conn) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def _manifest_photo_columns(conn) -> str:
+    """SQL fragment adding photo revision columns when this database has them."""
+    try:
+        names = {str(row[1]) for row in conn.execute("PRAGMA table_info(contacts)").fetchall()}
+    except sqlite3.Error:
+        return ""
+    wanted = [column for column in ("photo_sync_revision", "photo_drive_file_id") if column in names]
+    return "".join(f", {column}" for column in wanted)
+
+
 def _manifest_contact_entry_from_row(row, *, conn=None, include_content_digest: bool = False) -> dict:
     contact_id = int(row["id"])
     entry = {
@@ -5098,6 +5108,13 @@ def _manifest_contact_entry_from_row(row, *, conn=None, include_content_digest: 
         "given_name": _clean(row["given_name"]),
         "file_name": _contact_record_drive_filename(contact_id),
     }
+    # Photo revision rides in the list so any copy can see a newer photo without
+    # downloading every record (a phone upload must not lose to a higher edit count).
+    row_keys = set(row.keys()) if hasattr(row, "keys") else set()
+    if "photo_sync_revision" in row_keys:
+        entry["photo_sync_revision"] = int(row["photo_sync_revision"] or 0)
+    if "photo_drive_file_id" in row_keys:
+        entry["photo_drive_file_id"] = _clean(row["photo_drive_file_id"])
     if include_content_digest and conn is not None:
         payload = _build_shared_contact_record_payload(conn, contact_id)
         if payload:
@@ -5148,8 +5165,8 @@ def _replace_shared_contacts_manifest_from_local(
             continue
         if contact_id in refreshed:
             row = conn.execute(
-                """
-                SELECT id, shared_drive_revision, status, family_name, given_name
+                f"""
+                SELECT id, shared_drive_revision, status, family_name, given_name{_manifest_photo_columns(conn)}
                 FROM contacts
                 WHERE id = ?
                 """,
@@ -5206,8 +5223,8 @@ def _patch_uploaded_contacts_into_existing_manifest(
         if contact_id <= 0:
             continue
         row = conn.execute(
-            """
-            SELECT id, shared_drive_revision, status, family_name, given_name
+            f"""
+            SELECT id, shared_drive_revision, status, family_name, given_name{_manifest_photo_columns(conn)}
             FROM contacts
             WHERE id = ?
             """,
@@ -5253,8 +5270,8 @@ def _patch_shared_contacts_manifest(existing_manifest: dict, conn, contact_ids: 
 
 def _shared_contacts_manifest_payload(conn, *, include_content_digest: bool = False) -> dict:
     rows = conn.execute(
-        """
-        SELECT id, shared_drive_revision, status, family_name, given_name
+        f"""
+        SELECT id, shared_drive_revision, status, family_name, given_name{_manifest_photo_columns(conn)}
         FROM contacts
         ORDER BY id
         """
@@ -5743,6 +5760,110 @@ def _resolve_shared_contact_import_action(
     return "import"
 
 
+def _drive_photo_ahead_manifest_items(conn, remote_contacts: list[dict], *, skip_ids: set[int]) -> list[dict]:
+    """Manifest entries whose photo revision is higher than ours and not otherwise imported."""
+    try:
+        local_by_id = {
+            int(row["id"]): (int(row["photo_sync_revision"] or 0), int(row["photo_needs_export"] or 0))
+            for row in conn.execute("SELECT id, photo_sync_revision, photo_needs_export FROM contacts").fetchall()
+        }
+    except sqlite3.OperationalError:
+        return []  # Older/partial schema without photo columns: nothing to compare.
+    items: list[dict] = []
+    for item in remote_contacts:
+        contact_id = int(item.get("id") or 0)
+        if contact_id in skip_ids or contact_id not in local_by_id:
+            continue
+        local_revision, local_needs_export = local_by_id[contact_id]
+        if local_needs_export:
+            continue  # A photo pending here wins; it is about to be uploaded.
+        if int(item.get("photo_sync_revision") or 0) > local_revision and _clean(item.get("photo_drive_file_id")):
+            items.append(item)
+    return items
+
+
+def _adopt_drive_photos_ahead(access_token: str, storage: dict, items: list[dict]) -> int:
+    """Take only the photo from Drive records whose photo revision is ahead of ours."""
+    if not items:
+        return 0
+    record_files = _drive_children_by_name(access_token, parent_id=storage["contact_records_folder_id"])
+    adopted = 0
+    for item in items:
+        contact_id = int(item["id"])
+        filename = _clean(item.get("file_name")) or _contact_record_drive_filename(contact_id)
+        file_item = record_files.get(filename)
+        if not file_item or not _clean(file_item.get("id")):
+            continue
+        payload = _drive_load_json_file_content(access_token, _clean(file_item.get("id")))
+        remote_contact = payload.get("contact") if isinstance(payload, dict) else None
+        if not isinstance(remote_contact, dict) or not _remote_has_custom_drive_photo(remote_contact):
+            continue
+        remote_photo = _clean_contact_photo_path(remote_contact.get("photo"))
+        remote_drive_id = _clean(remote_contact.get("photo_drive_file_id"))
+        remote_revision = int(remote_contact.get("photo_sync_revision") or 0)
+        with get_connection() as conn:
+            local = conn.execute(
+                "SELECT google_contact_id, photo_sync_revision, photo_needs_export FROM contacts WHERE id = ?",
+                (contact_id,),
+            ).fetchone()
+            if not local or int(local["photo_needs_export"] or 0):
+                continue
+            if remote_revision <= int(local["photo_sync_revision"] or 0):
+                continue
+            remote_google_id = _clean(remote_contact.get("google_contact_id"))
+            local_google_id = _clean(local["google_contact_id"])
+            if remote_google_id and local_google_id and remote_google_id != local_google_id:
+                continue
+            conn.execute(
+                """
+                UPDATE contacts
+                SET photo = ?, photo_drive_file_id = ?, photo_sync_revision = ?, photo_needs_export = 0
+                WHERE id = ?
+                """,
+                (remote_photo, remote_drive_id, remote_revision, contact_id),
+            )
+            conn.commit()
+        _download_shared_contact_photo_from_drive(access_token, remote_photo, remote_drive_id)
+        adopted += 1
+    if adopted:
+        _LOGGER.info("Adopted %d newer contact photo(s) from Drive.", adopted)
+    return adopted
+
+
+def _adopt_newer_drive_photos_before_export(access_token: str, storage: dict, manifest: dict) -> int:
+    """Never let an export overwrite a Drive photo that has a higher photo revision."""
+    try:
+        with get_connection() as conn:
+            items = _drive_photo_ahead_manifest_items(
+                conn,
+                _shared_contact_manifest_entries(manifest),
+                skip_ids=set(),
+            )
+        return _adopt_drive_photos_ahead(access_token, storage, items)
+    except (HTTPError, URLError, OSError, RuntimeError) as exc:
+        _LOGGER.warning("Could not check Drive for newer contact photos before export: %s", exc)
+        return 0
+
+
+def _local_photo_is_newer_than_remote(local_row: dict, remote_row: dict) -> bool:
+    """True when this copy holds a real uploaded photo with a higher photo revision.
+
+    Compared on photo_sync_revision, not the contact's overall edit count, so a
+    phone photo upload still wins after someone else edits other fields.
+    """
+    local_revision = int(local_row.get("photo_sync_revision") or 0)
+    remote_revision = int(remote_row.get("photo_sync_revision") or 0)
+    if local_revision <= remote_revision:
+        return False
+    if _contact_has_usable_local_photo(local_row):
+        return True
+    # A photo uploaded here and not yet sent to Drive has no Drive file id yet.
+    if int(local_row.get("photo_needs_export") or 0):
+        local_path = _contact_photo_local_path(_clean_contact_photo_path(local_row.get("photo")))
+        return local_path is not None and local_path.is_file()
+    return False
+
+
 def _merge_shared_contact_record_from_drive(conn, payload: dict) -> int:
     contact_row = payload.get("contact")
     if not isinstance(contact_row, dict) or not contact_row:
@@ -5800,6 +5921,16 @@ def _merge_shared_contact_record_from_drive(conn, payload: dict) -> int:
             normalized_contact_row["etag"] = existing.get("etag") or normalized_contact_row.get("etag")
             if _clean(existing.get("status")):
                 normalized_contact_row["status"] = existing["status"]
+        if _local_photo_is_newer_than_remote(existing, normalized_contact_row):
+            # A higher edit count on the other copy must not erase a newer photo
+            # (for example one uploaded from the phone). Keep it and push it back.
+            for column in ("photo", "photo_drive_file_id", "photo_sync_revision"):
+                normalized_contact_row[column] = existing.get(column)
+            normalized_contact_row["photo_needs_export"] = 1
+            normalized_contact_row["shared_drive_needs_export"] = 1
+            normalized_contact_row["shared_drive_revision"] = (
+                int(normalized_contact_row.get("shared_drive_revision") or 0) + 1
+            )
         existing_mtg = _clean(existing.get("mtg_home_elder_flag"))
         incoming_mtg = _clean(normalized_contact_row.get("mtg_home_elder_flag"))
         incoming_cleared = _clean(normalized_contact_row.get("mtg_home_elder_cleared_at"))
@@ -6345,6 +6476,8 @@ def export_shared_contacts_to_google_drive() -> bool:
         else:
             bootstrap_needed = (not manifest_is_v2) or bootstrap_remaining_count > 0
 
+    if manifest_is_v2:
+        _adopt_newer_drive_photos_before_export(access_token, storage, existing_manifest)
     if pending_photo_export_count > 0:
         _set_drive_upload_step("Drive: uploading contact photos")
         _sync_pending_contact_photos_to_google_drive(access_token, storage["contact_photos_folder_id"])
@@ -7038,6 +7171,20 @@ def import_shared_contacts_from_google_drive(
         mark_contacts_manifest_for_drive_export()
         removed_contact_ids = set()
 
+    # A photo uploaded on the phone can lose the whole-contact revision race against an
+    # edit made here, so adopt Drive photos with a higher photo revision on their own.
+    try:
+        with get_connection() as conn:
+            photo_ahead_items = _drive_photo_ahead_manifest_items(
+                conn,
+                remote_contacts,
+                skip_ids={int(item["id"]) for item in changed_contacts},
+            )
+        if photo_ahead_items:
+            _adopt_drive_photos_ahead(token, resolved_storage, photo_ahead_items)
+    except (HTTPError, URLError, OSError, RuntimeError) as exc:
+        _LOGGER.warning("Could not adopt newer Drive contact photos: %s", exc)
+
     # Fast path: dataset revision differed, but no per-contact Drive-ahead work and no
     # removals. Adopt the remote dataset revision without listing/downloading records.
     if not changed_contacts and not removed_contact_ids:
@@ -7361,6 +7508,8 @@ def _photo_after_google_pull(existing_row: dict, incoming_photo: str) -> str:
 def _contact_needs_photo_sync(local_row: dict, remote_row: dict) -> bool:
     if not _remote_has_custom_drive_photo(remote_row):
         return False
+    if _local_photo_is_newer_than_remote(local_row, remote_row):
+        return False
     remote_photo = _clean_contact_photo_path(remote_row.get("photo"))
     remote_drive_id = _clean(remote_row.get("photo_drive_file_id"))
     remote_revision = int(remote_row.get("photo_sync_revision") or 0)
@@ -7461,9 +7610,35 @@ def _apply_shared_contact_app_fields(
     remote_photo = _clean_contact_photo_path(remote_row.get("photo"))
     remote_drive_id = _clean(remote_row.get("photo_drive_file_id"))
     remote_photo_revision = int(remote_row.get("photo_sync_revision") or 0)
-    apply_photo = _remote_has_custom_drive_photo(remote_row)
+    local_photo_newer = _local_photo_is_newer_than_remote(local_row, remote_row)
+    apply_photo = _remote_has_custom_drive_photo(remote_row) and not local_photo_newer
     with get_connection() as conn:
-        if apply_photo:
+        if local_photo_newer:
+            # Our photo is newer than the one in shared storage (phone upload that lost
+            # a revision race). Keep it, and queue the contact so Drive gets it back.
+            conn.execute(
+                """
+                UPDATE contacts
+                SET
+                  mtg_home_elder_flag = ?,
+                  mtg_home_elder_cleared_at = ?,
+                  meets_in_state = ?,
+                  birthday = ?,
+                  shared_drive_revision = ?,
+                  shared_drive_needs_export = 1,
+                  photo_needs_export = 1
+                WHERE id = ?
+                """,
+                (
+                    mtg_home_elder_flag,
+                    mtg_home_elder_cleared_at,
+                    meets_in_state,
+                    birthday,
+                    int(remote_revision) + 1,
+                    int(local_row["id"]),
+                ),
+            )
+        elif apply_photo:
             conn.execute(
                 """
                 UPDATE contacts
@@ -7521,6 +7696,8 @@ def _shared_contact_app_fields_stale(local_row: dict, remote_row: dict, remote_r
     local_revision = int(local_row.get("shared_drive_revision") or 0)
     if remote_revision > local_revision:
         return True
+    if _local_photo_is_newer_than_remote(local_row, remote_row):
+        return True  # Drive has an older photo; apply() queues ours for export.
     if _contact_needs_photo_sync(local_row, remote_row):
         return True
     local_mtg = _clean(local_row.get("mtg_home_elder_flag"))
@@ -7768,6 +7945,7 @@ def sync_mobile_contact_app_fields_from_google_drive(
                   photo,
                   photo_drive_file_id,
                   photo_sync_revision,
+                  photo_needs_export,
                   shared_drive_revision
                 FROM contacts
                 """
@@ -7820,6 +7998,7 @@ def sync_mobile_contact_app_fields_for_contact(
               photo,
               photo_drive_file_id,
               photo_sync_revision,
+              photo_needs_export,
               shared_drive_revision
             FROM contacts
             WHERE id = ?
@@ -8678,6 +8857,7 @@ def export_mobile_pending_shared_contacts_to_google_drive(
     existing_manifest = _drive_load_contacts_manifest_cached(token, resolved_storage)
     if str(existing_manifest.get("format") or "").strip() != "contactsfreeshare.shared_contacts.v2":
         return 0
+    _adopt_newer_drive_photos_before_export(token, resolved_storage, existing_manifest)
 
     keep_unseen_drive_ids = _keep_drive_ids_not_in_local_for_incremental_export()
     contact_record_files: dict[str, dict] = {}
