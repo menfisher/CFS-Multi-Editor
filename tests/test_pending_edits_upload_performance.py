@@ -224,6 +224,54 @@ class PendingEditsUploadPerformanceTests(unittest.TestCase):
         self.assertEqual(set(by_id), {1, 9000})
         self.assertNotIn(9001, by_id)
 
+    def test_phone_patch_keeps_desktop_id_when_phone_holds_old_id_for_same_person(self) -> None:
+        """Phone has the old ID; the desktop's renumbered card on Drive must survive."""
+        existing = {
+            "format": "contactsfreeshare.shared_contacts.v2",
+            "contacts": [
+                {"id": 1, "shared_drive_revision": 2, "status": "", "family_name": "Smith",
+                 "given_name": "John", "file_name": "contact_1.json"},
+                {"id": 9001, "shared_drive_revision": 1, "status": "", "family_name": "Smith",
+                 "given_name": "John", "file_name": "contact_9001.json"},
+            ],
+        }
+        with patch(
+            "app.services.google_sync_service._build_shared_contact_record_payload",
+            return_value={"content_digest": "abc"},
+        ):
+            patched = _patch_uploaded_contacts_into_existing_manifest(
+                self.conn,
+                existing,
+                [1],
+                drop_drive_ids_not_in_local=False,
+                drop_same_name_leftovers=False,
+            )
+            replaced = _replace_shared_contacts_manifest_from_local(
+                self.conn,
+                existing_manifest=existing,
+                refreshed_contact_ids=[1],
+                keep_drive_ids_not_in_local=True,
+                drop_same_name_leftovers=False,
+            )
+        self.assertEqual({item["id"] for item in patched["contacts"]}, {1, 9001})
+        self.assertIn(9001, {item["id"] for item in replaced["contacts"]})
+
+    def test_only_desktop_editor_may_drop_same_name_leftovers(self) -> None:
+        from app.services import google_sync_service as gss
+
+        with patch.object(gss, "_is_mobile_data_root", return_value=True):
+            self.assertFalse(gss._may_drop_same_name_drive_leftovers())
+        with (
+            patch.object(gss, "_is_mobile_data_root", return_value=False),
+            patch.object(gss, "_this_copy_holds_editor_lock", return_value=False),
+        ):
+            self.assertFalse(gss._may_drop_same_name_drive_leftovers())
+        with (
+            patch.object(gss, "_is_mobile_data_root", return_value=False),
+            patch.object(gss, "_this_copy_holds_editor_lock", return_value=True),
+        ):
+            self.assertTrue(gss._may_drop_same_name_drive_leftovers())
+
     def test_keep_local_manifest_drops_same_name_drive_leftover(self) -> None:
         existing = {
             "format": "contactsfreeshare.shared_contacts.v2",
