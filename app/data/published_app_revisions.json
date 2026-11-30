@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.267",
+      "version": "1.268",
       "date_display": "11/29/2026",
+      "description": "Phone and CFS now keep the same contact IDs, so edits work the same wherever they are made."
+    },
+    {
+      "date_display": "11/29/2026",
+      "version": "1.267",
       "description": "Photos uploaded from the mobile app are now kept and stored on CFS; an older photo can no longer overwrite a newer one."
     },
     {
