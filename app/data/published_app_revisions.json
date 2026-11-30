@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.266",
+      "version": "1.267",
       "date_display": "11/29/2026",
+      "description": "Photos uploaded from the mobile app are now kept and stored on CFS; an older photo can no longer overwrite a newer one."
+    },
+    {
+      "date_display": "11/29/2026",
+      "version": "1.266",
       "description": "The roster banner now names the exact problem, Fix automatically explains what is blocking it, and Share retries groups that hit Google timeouts."
     },
     {
