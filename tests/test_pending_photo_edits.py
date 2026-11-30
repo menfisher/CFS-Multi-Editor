@@ -105,7 +105,24 @@ class PendingPhotoEditsTests(unittest.TestCase):
             "photo": "/static/uploads/contact_photos/example.jpg",
         }
 
-        self.assertIsNone(get_pending_photo_change_for_contact(contact))
+        # The change is still reported, flagged so the page can hide it: the photo is
+        # already this contact's photo AND the file is on this computer.
+        with patch(
+            "app.services.changes_list_service.pending_photo_path_is_available",
+            return_value=True,
+        ):
+            change = get_pending_photo_change_for_contact(contact)
+        self.assertTrue(change["already_local"])
+        self.assertTrue(change["available"])
+
+        # Same photo name but the file is missing here: it is not "already local".
+        with patch(
+            "app.services.changes_list_service.pending_photo_path_is_available",
+            return_value=False,
+        ):
+            change = get_pending_photo_change_for_contact(contact)
+        self.assertFalse(change["already_local"])
+        self.assertFalse(change["available"])
 
     def test_enrich_changes_entry_adds_contact_edit_url(self) -> None:
         from app.services.changes_list_service import enrich_changes_entry_for_display

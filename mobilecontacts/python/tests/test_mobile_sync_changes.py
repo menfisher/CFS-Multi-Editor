@@ -164,7 +164,10 @@ class MobileEditorShareSyncTests(unittest.TestCase):
         self.assertEqual(result["contact_upload_count"], 1)
         share_sync_mock.assert_called_once_with("owner@example.com", ["people/123"])
         record_result_mock.assert_called_once()
-        download_mock.assert_called_once_with(force_full_fetch=False, skip_drive_reconcile=True)
+        # After an upload the Google download is deliberately skipped (it returns the
+        # contact we just sent, takes seconds, and can blank photos); it runs on the
+        # next Sync that has nothing to upload.
+        download_mock.assert_not_called()
 
     @patch(
         "app.services.google_sync_service.sync_google_contact_changes",

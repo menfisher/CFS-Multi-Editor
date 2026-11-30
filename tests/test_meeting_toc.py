@@ -12,6 +12,13 @@ from app.services.meeting_toc_service import (
 )
 
 
+def _pdf_text(pdf_bytes: bytes) -> str:
+    import fitz
+
+    with fitz.open(stream=pdf_bytes, filetype="pdf") as document:
+        return "\n".join(page.get_text() for page in document)
+
+
 def _sample_fields() -> list[dict]:
     return [
         {
@@ -84,6 +91,9 @@ class MeetingTocTests(unittest.TestCase):
             print_order_mode="default",
             print_order_json="",
         )
-        self.assertGreater(listed.count(b"Hillsborough"), unlisted.count(b"Hillsborough"))
-        self.assertIn(b"Hillsborough", unlisted)
-        self.assertIn(b"Ada Lovelace", unlisted)
+        # PDF page streams are compressed, so read the text the way a viewer does.
+        listed_text = _pdf_text(listed)
+        unlisted_text = _pdf_text(unlisted)
+        self.assertGreater(listed_text.count("Hillsborough"), unlisted_text.count("Hillsborough"))
+        self.assertIn("Hillsborough", unlisted_text)  # still printed as the meeting heading
+        self.assertIn("Ada Lovelace", unlisted_text)
