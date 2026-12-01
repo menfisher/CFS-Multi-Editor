@@ -1,14 +1,17 @@
+import json
 import tempfile
 import time
 import unittest
 from contextlib import contextmanager
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from app.database import initialize_database, set_request_db_path
 from app.services import google_sync_service as gss
 from app.services import roster_fix_service as fix
-from app.services.roster_check_service import build_roster_report, condense_card_check
+from app.services.roster_check_service import build_roster_report, condense_card_check, drive_true_extra_and_missing_ids
 
 
 @contextmanager
@@ -79,6 +82,47 @@ class RosterReportTests(unittest.TestCase):
         self.assertIn("under different IDs", text)
         self.assertIn("follow Drive's contact IDs", text)
         self.assertNotIn("no longer in CFS", text)
+
+    def test_nickname_variants_count_as_renumbered_not_extra_and_missing(self) -> None:
+        report = build_roster_report(
+            cfs_people=[
+                {"id": 1, "google_contact_id": "people/jeane", "name": 'Jeane, Matilda (Tillie)'},
+                {"id": 2, "google_contact_id": "people/walden", "name": 'Walden, Steve "Stevie"'},
+                {"id": 3, "google_contact_id": "people/clemens", "name": "Clemens, Charlene"},
+                {"id": 4, "google_contact_id": "people/chad", "name": "Burns, Chad"},
+            ],
+            google_people=[
+                {"id": "people/jeane", "name": 'Jeane, Matilda (Tillie)'},
+                {"id": "people/walden", "name": 'Walden, Steve "Stevie"'},
+                {"id": "people/clemens", "name": "Clemens, Charlene"},
+                {"id": "people/chad", "name": "Burns, Chad"},
+            ],
+            drive_ids={10, 20, 30, 40, 50},
+            drive_labels={
+                10: "Jeane, Matilda (Tilly)",
+                20: "Walden, Steve",
+                30: "Clemens, Charlene (Clara)",
+                40: "Morrison, Larry",
+                50: "Jernigan, Shirley",
+            },
+            recipient_maps={"a@gmail.com": {"people/jeane", "people/walden", "people/clemens", "people/chad"}},
+        )
+        kinds = {item["kind"] for item in report["issues"]}
+        self.assertIn("drive_renumbered", kinds)
+        self.assertNotIn("no longer in CFS", " ".join(
+            item["text"] for item in report["issues"] if item["kind"] == "drive_renumbered"
+        ))
+        extra_text = " ".join(item["text"] for item in report["issues"] if item["kind"] == "drive_extra")
+        missing_text = " ".join(item["text"] for item in report["issues"] if item["kind"] == "drive_missing")
+        self.assertIn("Morrison, Larry", extra_text)
+        self.assertIn("Jernigan, Shirley", extra_text)
+        self.assertNotIn("Jeane", extra_text)
+        self.assertNotIn("Walden", extra_text)
+        self.assertIn("Burns, Chad", missing_text)
+        self.assertNotIn("Jeane", missing_text)
+        missing_ids, extra_ids = drive_true_extra_and_missing_ids(report)
+        self.assertEqual(missing_ids, [4])
+        self.assertEqual(extra_ids, [40, 50])
 
     def test_ids_and_extras_are_reported(self) -> None:
         report = self._report(
@@ -392,6 +436,37 @@ class RosterFixRunnerTests(unittest.TestCase):
         with patch.object(fix, "export_shared_contacts_to_google_drive") as export:
             self.assertEqual(fix._fix_drive({"drive_missing_ids": [], "drive_extra_ids": []}), [])
         export.assert_not_called()
+
+    def test_drive_fix_retries_export_after_401(self) -> None:
+        report = {
+            "drive_missing_ids": [4],
+            "drive_extra_ids": [9],
+            "drive_missing": ["Burns, Chad"],
+            "drive_extra": ["Morrison, Larry"],
+        }
+        calls = {"n": 0}
+
+        def fake_export():
+            calls["n"] += 1
+            if calls["n"] == 1:
+                payload = json.dumps({"error": {"message": "Invalid Credentials", "status": "UNAUTHENTICATED"}}).encode()
+                raise HTTPError(
+                    "https://www.googleapis.com/upload/drive/v3/files/x",
+                    401,
+                    "Unauthorized",
+                    None,
+                    BytesIO(payload),
+                )
+
+        with (
+            patch.object(fix, "mark_contact_for_drive_export"),
+            patch.object(fix, "mark_contacts_manifest_for_drive_export"),
+            patch.object(fix, "export_shared_contacts_to_google_drive", side_effect=fake_export),
+            _drive_realign_patches(),
+        ):
+            lines = fix._fix_drive(report)
+        self.assertEqual(calls["n"], 2)
+        self.assertTrue(any("added 1" in line for line in lines))
 
     def test_drive_fix_realigns_instead_of_publishing_a_foreign_id_space(self) -> None:
         report = {"drive_missing_ids": [100, 101], "drive_extra_ids": [9000, 9001]}

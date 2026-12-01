@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from urllib.parse import urlencode
 
@@ -256,16 +257,66 @@ def condense_card_check(result: dict | None) -> dict:
     }
 
 
+def _roster_person_key(label: str) -> str:
+    """Family name plus first given name, ignoring nicknames in quotes or parentheses."""
+    text = str(label or "").strip().lower()
+    text = re.sub(r"\([^)]*\)", " ", text)
+    text = re.sub(r'"[^"]*"', " ", text)
+    text = re.sub(r"'[^']*'", " ", text)
+    parts = text.replace(",", " ").split()
+    if len(parts) >= 2:
+        return f"{parts[0]} {parts[1]}"
+    return " ".join(parts)
+
+
 def _partition_renumbered_drive_labels(
     drive_missing: list[str],
     drive_extra: list[str],
 ) -> tuple[list[str], list[str], list[str]]:
-    extra_set = {str(item).strip() for item in drive_extra if str(item).strip()}
-    remapped = [name for name in drive_missing if str(name).strip() in extra_set]
-    remapped_set = set(remapped)
-    still_extra = [name for name in drive_extra if str(name).strip() not in remapped_set]
-    still_missing = [name for name in drive_missing if str(name).strip() not in remapped_set]
+    extra_by_key: dict[str, list[str]] = {}
+    for name in drive_extra:
+        label = str(name).strip()
+        key = _roster_person_key(label)
+        if label and key:
+            extra_by_key.setdefault(key, []).append(label)
+    remapped: list[str] = []
+    remapped_set: set[str] = set()
+    remapped_extra: set[str] = set()
+    for name in drive_missing:
+        label = str(name).strip()
+        if not label:
+            continue
+        key = _roster_person_key(label)
+        matches = extra_by_key.get(key) or []
+        if len(matches) != 1:
+            continue
+        remapped.append(label)
+        remapped_set.add(label)
+        remapped_extra.add(matches[0])
+    still_extra = [str(name).strip() for name in drive_extra if str(name).strip() not in remapped_extra]
+    still_missing = [str(name).strip() for name in drive_missing if str(name).strip() not in remapped_set]
     return remapped, still_missing, still_extra
+
+
+def drive_true_extra_and_missing_ids(report: dict) -> tuple[list[int], list[int]]:
+    """IDs to add/remove after same-person ID mismatches are set aside."""
+    missing_ids = [int(i) for i in report.get("drive_missing_ids") or [] if int(i) > 0]
+    extra_ids = [int(i) for i in report.get("drive_extra_ids") or [] if int(i) > 0]
+    missing_names = [str(name).strip() for name in report.get("drive_missing") or []]
+    extra_names = [str(name).strip() for name in report.get("drive_extra") or []]
+    if (
+        len(missing_names) == len(missing_ids)
+        and len(extra_names) == len(extra_ids)
+        and (missing_names or extra_names)
+    ):
+        _remapped, still_missing, still_extra = _partition_renumbered_drive_labels(
+            missing_names, extra_names
+        )
+        still_missing_set = set(still_missing)
+        still_extra_set = set(still_extra)
+        missing_ids = [contact_id for contact_id, name in zip(missing_ids, missing_names) if name in still_missing_set]
+        extra_ids = [contact_id for contact_id, name in zip(extra_ids, extra_names) if name in still_extra_set]
+    return missing_ids, extra_ids
 
 
 def build_roster_headline(issues: list[dict]) -> str:

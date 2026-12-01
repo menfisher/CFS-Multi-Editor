@@ -36,9 +36,11 @@ from app.services.google_sync_service import (
     _get_valid_access_token,
     _google_person_import_fields,
     _insert_contact_from_google_person,
+    _looks_like_expired_access_token_error,
     _queue_unuploaded_local_contacts,
     _schedule_share_app_contact_sync,
     _update_contact_from_google_person,
+    describe_google_http_error,
     export_shared_contacts_to_google_drive,
     export_shared_data_after_edit,
     get_current_editor_initials,
@@ -51,7 +53,12 @@ from app.services.google_sync_service import (
     sync_shared_data_from_google_drive,
     upload_google_contacts,
 )
-from app.services.roster_check_service import _load_saved_report, _save_report, refresh_share_roster_check
+from app.services.roster_check_service import (
+    _load_saved_report,
+    _save_report,
+    drive_true_extra_and_missing_ids,
+    refresh_share_roster_check,
+)
 from app.services.share_sync_service import fix_share_recipient_cards, sync_share_app_contact_changes
 
 _LOGGER = logging.getLogger(__name__)
@@ -269,10 +276,40 @@ def _on_drive_pull_progress(phase, processed_count=None, total_count=None, curre
     _progress(" · ".join(pieces))
 
 
+def _export_drive_contacts_refreshing_auth() -> None:
+    """Write Drive contacts, refreshing Google access once if the token expired."""
+    from app.services.google_sync_service import _get_valid_access_token
+
+    try:
+        export_shared_contacts_to_google_drive()
+        return
+    except HTTPError as exc:
+        message = describe_google_http_error(exc)
+        if not _looks_like_expired_access_token_error(exc, message):
+            raise
+        _step("Google sign-in expired. Refreshing and continuing")
+        _get_valid_access_token(force_refresh=True)
+        export_shared_contacts_to_google_drive()
+
+
+def _fix_error_message(exc: BaseException) -> str:
+    if isinstance(exc, HTTPError):
+        detail = describe_google_http_error(exc)
+        if exc.code == 401 or _looks_like_expired_access_token_error(exc, detail):
+            return "Google sign-in expired. Reconnect Google, then tap Fix automatically again."
+        return f"The fix stopped: {detail[:160]}"
+    text = str(exc)
+    lowered = text.lower()
+    if "401" in text or "unauthorized" in lowered or "reconnect" in lowered:
+        return "Google sign-in expired. Reconnect Google, then tap Fix automatically again."
+    return f"The fix stopped: {text[:160]}"
+
+
 def _fix_drive(report: dict) -> list[str]:
-    missing = [int(i) for i in report.get("drive_missing_ids") or [] if int(i) > 0]
-    extra = [int(i) for i in report.get("drive_extra_ids") or [] if int(i) > 0]
-    if not missing and not extra:
+    missing, extra = drive_true_extra_and_missing_ids(report)
+    raw_missing = [int(i) for i in report.get("drive_missing_ids") or [] if int(i) > 0]
+    raw_extra = [int(i) for i in report.get("drive_extra_ids") or [] if int(i) > 0]
+    if not raw_missing and not raw_extra:
         return []
     from app.services.google_sync_service import (
         _ensure_shared_drive_storage,
@@ -288,6 +325,8 @@ def _fix_drive(report: dict) -> list[str]:
     mapping = _realign_local_ids_to_drive_if_diverged(token, storage, manifest)
     if mapping:
         return [f"Google Drive: this copy now uses Drive's IDs for {len(mapping)} contact(s)"]
+    if not missing and not extra:
+        return []
     parts = []
     if missing:
         parts.append(f"adding {len(missing)}")
@@ -297,7 +336,8 @@ def _fix_drive(report: dict) -> list[str]:
     for contact_id in missing:
         mark_contact_for_drive_export(contact_id)
     mark_contacts_manifest_for_drive_export()
-    export_shared_contacts_to_google_drive()
+    _get_valid_access_token(force_refresh=True)
+    _export_drive_contacts_refreshing_auth()
     lines = []
     if extra:
         lines.append(f"Google Drive: removed {len(extra)} contact(s) no longer in CFS")
@@ -608,8 +648,13 @@ def _run_fix() -> None:
         )
     except Exception as exc:  # noqa: BLE001
         _LOGGER.exception("Roster fix failed")
-        _set_state(ok=False, message=f"The fix stopped: {str(exc)[:160]}")
-        lines.append(f"Fix stopped early: {str(exc)[:120]}")
+        message = _fix_error_message(exc)
+        _set_state(ok=False, message=message)
+        lines.append(f"Fix stopped early: {message}")
+        try:
+            refresh_share_roster_check(deep=False)
+        except Exception:
+            pass
     finally:
         _log_to_edit_list("Share roster fix", lines)
         _set_state(running=False, step="", finished_at=time.time())

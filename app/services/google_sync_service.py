@@ -3799,17 +3799,29 @@ def _drive_json_request(
     headers: dict | None = None,
     timeout: int = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> dict:
-    request_headers = {"Authorization": f"Bearer {access_token}"}
-    if headers:
-        request_headers.update(headers)
-    return _json_request(
-        url,
-        method=method,
-        headers=request_headers,
-        json_data=json_data,
-        raw_data=raw_data,
-        timeout=timeout,
-    )
+    token = str(access_token or "")
+    last_error: HTTPError | None = None
+    for auth_attempt in (0, 1):
+        request_headers = {"Authorization": f"Bearer {token}"}
+        if headers:
+            request_headers.update(headers)
+        try:
+            return _json_request(
+                url,
+                method=method,
+                headers=request_headers,
+                json_data=json_data,
+                raw_data=raw_data,
+                timeout=timeout,
+            )
+        except HTTPError as exc:
+            last_error = exc
+            message = _http_error_message(exc)
+            if auth_attempt == 0 and _looks_like_expired_access_token_error(exc, message):
+                token, _account_email = _get_valid_access_token(force_refresh=True)
+                continue
+            raise
+    raise last_error or RuntimeError("Google Drive request failed.")
 
 
 def _drive_query_literal(value: str) -> str:

@@ -161,6 +161,29 @@ class GoogleUploadTokenRefreshTests(unittest.TestCase):
             flush.assert_called()
             self.assertIn("people/1", flushed_members)
 
+    def test_drive_request_refreshes_and_retries_after_401(self) -> None:
+        calls = {"n": 0}
+
+        def fake_json_request(*_args, **_kwargs):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise _http_error(401, "Invalid Credentials")
+            return {"id": "file-1"}
+
+        with (
+            patch.object(gss, "_json_request", side_effect=fake_json_request),
+            patch.object(
+                gss,
+                "_refresh_access_token",
+                return_value={"access_token": "new-token", "expires_in": 3600},
+            ) as refresh,
+            patch.object(gss, "_fetch_userinfo", return_value={"email": "owner@example.com", "sub": ""}),
+        ):
+            payload = gss._drive_json_request("https://www.googleapis.com/drive/v3/files/1", "old-token")
+        self.assertEqual(payload, {"id": "file-1"})
+        self.assertEqual(calls["n"], 2)
+        refresh.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
