@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.268",
+      "version": "1.269",
+      "date_display": "12/1/2026",
+      "description": "Every Editor now follows Google Drive's contact IDs on sign-in, so one copy cannot rewrite the shared list for everyone else. Sign-in still warns when a newer app version is available."
+    },
+    {
       "date_display": "11/29/2026",
+      "version": "1.268",
       "description": "Phone and CFS now keep the same contact IDs, so edits work the same wherever they are made."
     },
     {
