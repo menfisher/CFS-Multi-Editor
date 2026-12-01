@@ -1,12 +1,25 @@
 import tempfile
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
 from app.database import initialize_database, set_request_db_path
+from app.services import google_sync_service as gss
 from app.services import roster_fix_service as fix
 from app.services.roster_check_service import build_roster_report, condense_card_check
+
+
+@contextmanager
+def _drive_realign_patches(mapping=None):
+    with (
+        patch.object(gss, "_get_valid_access_token", return_value=("token", "owner@example.com")),
+        patch.object(gss, "_ensure_shared_drive_storage", return_value={}),
+        patch.object(gss, "_drive_load_contacts_manifest_cached", return_value={}),
+        patch.object(gss, "_realign_local_ids_to_drive_if_diverged", return_value=mapping or {}),
+    ):
+        yield
 
 
 def _card_reply(**counts):
@@ -63,7 +76,8 @@ class RosterReportTests(unittest.TestCase):
         text = " ".join(item["text"] for item in report["issues"])
         self.assertIn("Bible, Keith", text)
         self.assertIn("Scarborough, Matt", text)
-        self.assertIn("old IDs", text)
+        self.assertIn("under different IDs", text)
+        self.assertIn("follow Drive's contact IDs", text)
         self.assertNotIn("no longer in CFS", text)
 
     def test_ids_and_extras_are_reported(self) -> None:
@@ -265,10 +279,12 @@ class RosterFixRunnerTests(unittest.TestCase):
                 steps.append(changes["step"])
             real_set(**changes)
 
-        with patch.object(fix, "mark_contact_for_drive_export"), patch.object(
-            fix, "mark_contacts_manifest_for_drive_export"
-        ), patch.object(fix, "export_shared_contacts_to_google_drive"), patch.object(
-            fix, "_set_state", new=spy
+        with (
+            patch.object(fix, "mark_contact_for_drive_export"),
+            patch.object(fix, "mark_contacts_manifest_for_drive_export"),
+            patch.object(fix, "export_shared_contacts_to_google_drive"),
+            patch.object(fix, "_set_state", new=spy),
+            _drive_realign_patches(),
         ):
             lines = fix._fix_drive({"drive_missing_ids": [1, 2], "drive_extra_ids": [9]})
         self.assertTrue(any("adding 2" in step and "removing 1" in step for step in steps))
@@ -360,9 +376,12 @@ class RosterFixRunnerTests(unittest.TestCase):
 
     def test_drive_fix_marks_missing_and_exports(self) -> None:
         report = {"drive_missing_ids": [4, 5], "drive_extra_ids": [9]}
-        with patch.object(fix, "mark_contact_for_drive_export") as mark, patch.object(
-            fix, "mark_contacts_manifest_for_drive_export"
-        ) as manifest, patch.object(fix, "export_shared_contacts_to_google_drive") as export:
+        with (
+            patch.object(fix, "mark_contact_for_drive_export") as mark,
+            patch.object(fix, "mark_contacts_manifest_for_drive_export") as manifest,
+            patch.object(fix, "export_shared_contacts_to_google_drive") as export,
+            _drive_realign_patches(),
+        ):
             lines = fix._fix_drive(report)
         self.assertEqual([call.args[0] for call in mark.call_args_list], [4, 5])
         manifest.assert_called_once()
@@ -373,6 +392,18 @@ class RosterFixRunnerTests(unittest.TestCase):
         with patch.object(fix, "export_shared_contacts_to_google_drive") as export:
             self.assertEqual(fix._fix_drive({"drive_missing_ids": [], "drive_extra_ids": []}), [])
         export.assert_not_called()
+
+    def test_drive_fix_realigns_instead_of_publishing_a_foreign_id_space(self) -> None:
+        report = {"drive_missing_ids": [100, 101], "drive_extra_ids": [9000, 9001]}
+        with (
+            patch.object(fix, "mark_contact_for_drive_export") as mark,
+            patch.object(fix, "export_shared_contacts_to_google_drive") as export,
+            _drive_realign_patches(mapping={100: 9000, 101: 9001}),
+        ):
+            lines = fix._fix_drive(report)
+        mark.assert_not_called()
+        export.assert_not_called()
+        self.assertEqual(lines, ["Google Drive: this copy now uses Drive's IDs for 2 contact(s)"])
 
     def test_google_missing_skipped_when_other_uploads_pending(self) -> None:
         from app.services.contact_service import create_contact

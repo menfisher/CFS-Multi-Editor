@@ -1,7 +1,10 @@
+import json
 import unittest
 from unittest.mock import patch
 
 from app.routes import google_sync as google_sync_routes
+from app.routes import home as home_routes
+from app.services import app_update_service as aus
 from app.services import google_sync_service as gss
 
 
@@ -70,6 +73,45 @@ class EditorSignInSpeedTests(unittest.TestCase):
         disconnect.assert_not_called()
         self.assertEqual(response.status_code, 303)
         self.assertIn("notice=editor_lock_blocked", str(response.headers.get("location") or ""))
+
+    def test_app_update_status_endpoint_reports_available_update(self) -> None:
+        status = {
+            "ok": True,
+            "update_available": True,
+            "current_version": "1.40",
+            "latest_version": "1.41",
+        }
+        with patch.object(home_routes, "get_app_update_status", return_value=status) as check:
+            response = home_routes.app_updates_status()
+        check.assert_called_once_with(timeout_seconds=8, include_drive=False)
+        payload = json.loads(response.body)
+        self.assertTrue(payload["update_available"])
+        self.assertEqual(payload["current_version"], "1.40")
+        self.assertEqual(payload["latest_version"], "1.41")
+        self.assertIn("1.40", payload["notice_message"])
+        self.assertIn("1.41", payload["notice_message"])
+
+    def test_signin_update_check_skips_drive(self) -> None:
+        with (
+            patch.object(aus, "get_current_app_version", return_value="1.40"),
+            patch.object(
+                aus,
+                "_get_public_manifest_url",
+                return_value="https://menfisher.github.io/contactsfreeshare-updates/app_update_manifest.json",
+            ),
+            patch.object(
+                aus,
+                "_load_manifest_from_url",
+                return_value={"latest_version": "1.41", "packages": {}},
+            ),
+            patch.object(aus, "get_google_sync_summary") as summary,
+            patch.object(aus, "import_app_update_manifest_from_google_drive") as drive,
+        ):
+            result = aus.get_app_update_status(timeout_seconds=8, include_drive=False)
+        summary.assert_not_called()
+        drive.assert_not_called()
+        self.assertTrue(result["update_available"])
+        self.assertEqual(result["latest_version"], "1.41")
 
 
 class EditorSharedDriveBackupTests(unittest.TestCase):

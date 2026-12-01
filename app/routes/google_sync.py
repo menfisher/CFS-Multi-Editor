@@ -71,7 +71,8 @@ def _google_connect_notice_url(notice: str) -> str:
 
 def _editor_signed_in_redirect_url() -> str:
     # Do not check GitHub/Drive for app updates here. That used to block Editor
-    # sign-in for up to 30s after the lock was already taken.
+    # sign-in for up to 30s after the lock was already taken. The Google Connect
+    # page checks /app-updates/status after load and upgrades this notice.
     return _google_connect_notice_url("editor_signed_in")
 
 

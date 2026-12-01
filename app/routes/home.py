@@ -269,6 +269,31 @@ def app_revisions_check_updates(return_to: str = Query(default="/app-revisions")
     return RedirectResponse(url=f"{safe_return_to}{separator}notice={notice}", status_code=303)
 
 
+@router.get("/app-updates/status")
+def app_updates_status():
+    status = get_app_update_status(timeout_seconds=8, include_drive=False)
+    current_version = str(status.get("current_version") or "").strip()
+    latest_version = str(status.get("latest_version") or "").strip()
+    update_available = bool(status.get("ok") and status.get("update_available"))
+    notice_message = ""
+    if update_available:
+        notice_message = get_notice_message(
+            "editor_signed_in_update_available",
+            current_version=current_version or "unknown",
+            latest_version=latest_version or "unknown",
+        )
+    return JSONResponse(
+        {
+            "ok": bool(status.get("ok")),
+            "update_available": update_available,
+            "current_version": current_version,
+            "latest_version": latest_version,
+            "notice_message": notice_message,
+        },
+        headers={"Cache-Control": "no-store"},
+    )
+
+
 @router.get("/app-updates/check")
 def app_updates_check():
     status = get_app_update_status()

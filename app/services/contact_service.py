@@ -342,6 +342,33 @@ def _delete_empty_meetingdata_sections_for_assignment_option(conn, kind: str, va
     return len(section_ids)
 
 
+def _delete_meetingdata_sections_for_assignment_option(conn, kind: str, value: str) -> int:
+    normalized_kind = str(kind or "").strip().lower()
+    normalized_value = str(value or "").strip()
+    if normalized_kind not in {"field", "meeting"} or not normalized_value:
+        return 0
+
+    column_name = "field_name" if normalized_kind == "field" else "meeting_name"
+    rows = conn.execute(
+        f"""
+        SELECT id, field_name, meeting_name
+        FROM meeting_sections_v2
+        WHERE {column_name} = ?
+        """,
+        (normalized_value,),
+    ).fetchall()
+    from app.services.field_end_list_service import is_field_end_list
+    from app.services.meeting_v2_service import _delete_meeting_v2_section_in_conn
+
+    removed_count = 0
+    for row in rows:
+        if is_field_end_list(row["field_name"], row["meeting_name"], conn=conn):
+            continue
+        if _delete_meeting_v2_section_in_conn(conn, int(row["id"])):
+            removed_count += 1
+    return removed_count
+
+
 def _rename_meetingdata_sections_for_assignment_option(conn, kind: str, old_value: str, new_value: str) -> int:
     normalized_kind = str(kind or "").strip().lower()
     normalized_old_value = str(old_value or "").strip()
@@ -474,7 +501,14 @@ def delete_contact_assignment_option(kind: str, value: str) -> str:
             """,
             (normalized_kind, normalized_value),
         )
+        removed_meetingdata_sections = _delete_meetingdata_sections_for_assignment_option(
+            conn,
+            normalized_kind,
+            normalized_value,
+        )
         conn.commit()
+    if removed_meetingdata_sections:
+        mark_meetingdata_for_drive_export()
     return normalized_value
 
 

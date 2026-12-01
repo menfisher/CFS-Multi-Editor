@@ -1,4 +1,4 @@
-"""Phones and non-Editor copies follow Drive's contact IDs, matched by Google contact id."""
+"""Every CFS copy follows Drive's contact IDs, matched by Google contact id."""
 
 from __future__ import annotations
 
@@ -136,6 +136,25 @@ class DriveIdAdoptionTests(unittest.TestCase):
         )
         self.assertEqual(gss.adopt_drive_contact_ids("t", {}, manifest), {})
 
+    def test_allow_large_renumbers_a_foreign_id_space_and_moves_blockers(self) -> None:
+        with get_connection() as conn:
+            conn.execute("INSERT INTO contacts (id, family_name, given_name) VALUES (14139, 'Other', 'Person')")
+            conn.commit()
+        manifest = _manifest(
+            _entry(14139, "Bible", "Keith", "people/c2"),
+            _entry(1, "Smith", "Jane", "people/c1"),
+        )
+        mapping = gss.adopt_drive_contact_ids("t", {}, manifest, allow_large=True)
+        self.assertEqual(mapping, {11606: 14139})
+        self.assertIn(14139, self._ids())
+        self.assertNotIn(11606, self._ids())
+        with get_connection() as conn:
+            other = conn.execute(
+                "SELECT id, family_name FROM contacts WHERE family_name = 'Other'"
+            ).fetchone()
+        self.assertIsNotNone(other)
+        self.assertNotEqual(int(other["id"]), 14139)
+
     def test_large_differences_look_like_a_different_id_space_and_are_left_alone(self) -> None:
         with get_connection() as conn:
             for index in range(60):
@@ -149,16 +168,19 @@ class DriveIdAdoptionTests(unittest.TestCase):
         )
         self.assertEqual(gss.adopt_drive_contact_ids("t", {}, manifest), {})
 
-    def test_only_phones_and_non_editor_copies_adopt(self) -> None:
+    def test_every_copy_follows_drive_ids_including_editors(self) -> None:
         with patch.object(gss, "_is_mobile_data_root", return_value=True):
             self.assertTrue(gss._should_adopt_drive_contact_ids())
         with (
             patch.object(gss, "_is_mobile_data_root", return_value=False),
             patch.object(gss, "_this_copy_holds_editor_lock", return_value=True),
         ):
-            self.assertFalse(gss._should_adopt_drive_contact_ids())
-            manifest = _manifest(_entry(14139, "Bible", "Keith", "people/c2"))
-            self.assertEqual(gss._adopt_drive_contact_ids_if_follower("t", {}, manifest), {})
+            self.assertTrue(gss._should_adopt_drive_contact_ids())
+            manifest = _manifest(
+                _entry(14139, "Bible", "Keith", "people/c2"),
+                _entry(1, "Smith", "Jane", "people/c1"),
+            )
+            self.assertEqual(gss._adopt_drive_contact_ids_if_follower("t", {}, manifest), {11606: 14139})
         with (
             patch.object(gss, "_is_mobile_data_root", return_value=False),
             patch.object(gss, "_this_copy_holds_editor_lock", return_value=False),
@@ -188,6 +210,126 @@ class DriveIdAdoptionTests(unittest.TestCase):
         ):
             gss._request_manifest_rewrite_for_identity_field(_manifest(_entry(1, "Smith", "Jane")))
             mark.assert_not_called()
+
+
+class EditorForeignIdSpaceTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        root = Path(self._tmpdir.name)
+        set_request_db_path(root / "app.sqlite3")
+        set_request_uploads_dir(root / "uploads")
+        initialize_database()
+        with get_connection() as conn:
+            for index in range(60):
+                conn.execute(
+                    """
+                    INSERT INTO contacts (
+                      id, family_name, given_name, google_contact_id,
+                      shared_drive_needs_export, shared_drive_revision
+                    )
+                    VALUES (?, ?, 'X', ?, 1, 1)
+                    """,
+                    (100 + index, f"Fam{index}", f"people/g{index}"),
+                )
+            conn.commit()
+
+    def tearDown(self) -> None:
+        set_request_db_path(None)
+        set_request_uploads_dir(None)
+        self._tmpdir.cleanup()
+
+    def _manifest(self) -> dict:
+        return _manifest(
+            *[_entry(9000 + index, f"Fam{index}", "X", f"people/g{index}") for index in range(60)]
+        )
+
+    def test_realign_follows_drive_and_clears_export_flags(self) -> None:
+        mapping = gss._realign_local_ids_to_drive_if_diverged("t", {}, self._manifest())
+        self.assertEqual(len(mapping), 60)
+        with get_connection() as conn:
+            ids = {int(row["id"]) for row in conn.execute("SELECT id FROM contacts")}
+            dirty = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM contacts WHERE shared_drive_needs_export = 1"
+                ).fetchone()["n"]
+            )
+        self.assertEqual(ids, set(range(9000, 9060)))
+        self.assertEqual(dirty, 0)
+
+    def test_editor_sign_in_does_not_queue_a_foreign_id_space_for_drive(self) -> None:
+        marked_ids: list[int] = []
+        with (
+            patch.object(
+                gss,
+                "get_google_sync_summary",
+                return_value={"state": {"contacts_sync_revision": 4}},
+            ),
+            patch.object(gss, "_this_copy_holds_editor_lock", return_value=True),
+            patch.object(gss, "_drive_load_json_file_content", return_value=self._manifest()),
+            patch.object(gss, "mark_contact_for_drive_export", side_effect=marked_ids.append),
+            patch.object(gss, "mark_contacts_manifest_for_drive_export") as mark_manifest,
+            patch.object(gss, "_store_local_sync_revisions"),
+            patch.object(gss, "_replace_contact_assignment_options"),
+            patch.object(gss, "_import_changed_contact_photos_from_google_drive"),
+            patch.object(gss, "collapse_stale_identity_duplicate_contacts", return_value=[]),
+        ):
+            gss.import_shared_contacts_from_google_drive(
+                access_token="token",
+                storage={"contacts_current_file_id": "current"},
+                remote_sync_state={"contacts_sync_revision": 5},
+                backfill_manifest_digests=False,
+            )
+        self.assertEqual(marked_ids, [])
+        mark_manifest.assert_not_called()
+        with get_connection() as conn:
+            ids = {int(row["id"]) for row in conn.execute("SELECT id FROM contacts")}
+            dirty = int(
+                conn.execute(
+                    "SELECT COUNT(*) AS n FROM contacts WHERE shared_drive_needs_export = 1"
+                ).fetchone()["n"]
+            )
+        self.assertEqual(ids, set(range(9000, 9060)))
+        self.assertEqual(dirty, 0)
+
+    def test_unuploaded_local_contact_is_kept_when_drive_omits_it(self) -> None:
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO contacts (
+                  id, family_name, given_name, google_contact_id,
+                  shared_drive_needs_export, shared_drive_bootstrapped
+                ) VALUES (50, 'New', 'Person', 'people/new', 1, 0)
+                """
+            )
+            conn.commit()
+        marked_ids: list[int] = []
+        with (
+            patch.object(
+                gss,
+                "get_google_sync_summary",
+                return_value={"state": {"contacts_sync_revision": 4}},
+            ),
+            patch.object(gss, "_this_copy_holds_editor_lock", return_value=True),
+            patch.object(gss, "_drive_load_json_file_content", return_value=self._manifest()),
+            patch.object(gss, "_delete_local_contact_record"),
+            patch.object(gss, "mark_contact_for_drive_export", side_effect=marked_ids.append),
+            patch.object(gss, "mark_contacts_manifest_for_drive_export") as mark_manifest,
+            patch.object(gss, "_store_local_sync_revisions"),
+            patch.object(gss, "_replace_contact_assignment_options"),
+            patch.object(gss, "_import_changed_contact_photos_from_google_drive"),
+            patch.object(gss, "collapse_stale_identity_duplicate_contacts", return_value=[]),
+        ):
+            gss.import_shared_contacts_from_google_drive(
+                access_token="token",
+                storage={"contacts_current_file_id": "current"},
+                remote_sync_state={"contacts_sync_revision": 5},
+                backfill_manifest_digests=False,
+            )
+        self.assertIn(50, marked_ids)
+        mark_manifest.assert_called()
+        with get_connection() as conn:
+            remaining = {int(row["id"]) for row in conn.execute("SELECT id FROM contacts")}
+        self.assertIn(50, remaining)
 
 
 if __name__ == "__main__":

@@ -103,7 +103,7 @@ def _current_platform_key() -> str:
     return "other"
 
 
-def _load_manifest_from_url(url: str) -> dict:
+def _load_manifest_from_url(url: str, *, timeout_seconds: int = 30) -> dict:
     # GitHub Pages / Fastly cache the manifest for up to 10 minutes. Bust that so
     # Editor sign-in notices see a just-published version immediately.
     cache_buster = str(int(time.time()))
@@ -118,7 +118,7 @@ def _load_manifest_from_url(url: str) -> dict:
         },
         method="GET",
     )
-    with urlopen(request, timeout=30) as response:
+    with urlopen(request, timeout=max(1, int(timeout_seconds))) as response:
         payload = json.loads(response.read().decode("utf-8"))
     return payload if isinstance(payload, dict) else {}
 
@@ -173,7 +173,7 @@ def _get_public_manifest_url() -> str:
     return get_expected_update_manifest_url()
 
 
-def _load_update_manifest() -> tuple[dict, str]:
+def _load_update_manifest(*, timeout_seconds: int = 30, include_drive: bool = True) -> tuple[dict, str]:
     candidates: list[tuple[dict, str]] = []
     url_error: Exception | None = None
     manifest_url = _get_public_manifest_url()
@@ -181,7 +181,7 @@ def _load_update_manifest() -> tuple[dict, str]:
         if _is_placeholder_manifest_url(manifest_url):
             raise RuntimeError("Set CONTACTSFREESHARE_UPDATE_MANIFEST_URL to the real public app_update_manifest.json URL before checking for app updates.")
         try:
-            manifest = _load_manifest_from_url(manifest_url)
+            manifest = _load_manifest_from_url(manifest_url, timeout_seconds=timeout_seconds)
             manifest["_manifest_url"] = manifest_url
             candidates.append((manifest, "url"))
         except (*NETWORK_REQUEST_ERRORS, RuntimeError, ValueError, json.JSONDecodeError) as exc:
@@ -189,22 +189,23 @@ def _load_update_manifest() -> tuple[dict, str]:
 
     # When Google is connected, also read the Drive App Updates copy and keep the newer
     # of URL vs Drive so a stale CDN response cannot hide a published release.
-    try:
-        google_summary = get_google_sync_summary()
-        account = google_summary.get("account") or {}
-        if str(account.get("status") or "") == "connected" and bool(account.get("drive_scope_ready")):
-            drive_payload = import_app_update_manifest_from_google_drive()
-            drive_manifest = dict(drive_payload.get("manifest") or {})
-            if drive_manifest:
-                drive_edition = str(drive_manifest.get("edition") or "").strip().lower()
-                if drive_edition and drive_edition != get_app_edition():
-                    drive_manifest = {}
-            if drive_manifest:
-                if manifest_url and not _is_placeholder_manifest_url(manifest_url):
-                    drive_manifest["_manifest_url"] = manifest_url
-                candidates.append((drive_manifest, "google_drive"))
-    except (*NETWORK_REQUEST_ERRORS, RuntimeError, ValueError, json.JSONDecodeError):
-        pass
+    if include_drive:
+        try:
+            google_summary = get_google_sync_summary()
+            account = google_summary.get("account") or {}
+            if str(account.get("status") or "") == "connected" and bool(account.get("drive_scope_ready")):
+                drive_payload = import_app_update_manifest_from_google_drive()
+                drive_manifest = dict(drive_payload.get("manifest") or {})
+                if drive_manifest:
+                    drive_edition = str(drive_manifest.get("edition") or "").strip().lower()
+                    if drive_edition and drive_edition != get_app_edition():
+                        drive_manifest = {}
+                if drive_manifest:
+                    if manifest_url and not _is_placeholder_manifest_url(manifest_url):
+                        drive_manifest["_manifest_url"] = manifest_url
+                    candidates.append((drive_manifest, "google_drive"))
+        except (*NETWORK_REQUEST_ERRORS, RuntimeError, ValueError, json.JSONDecodeError):
+            pass
 
     if not candidates:
         if url_error is not None:
@@ -249,11 +250,14 @@ def normalize_update_manifest(manifest: dict) -> dict:
     }
 
 
-def get_app_update_status() -> dict:
+def get_app_update_status(*, timeout_seconds: int = 30, include_drive: bool = True) -> dict:
     current_version = get_current_app_version()
     platform_key = _current_platform_key()
     try:
-        raw_manifest, source = _load_update_manifest()
+        raw_manifest, source = _load_update_manifest(
+            timeout_seconds=timeout_seconds,
+            include_drive=include_drive,
+        )
         manifest = normalize_update_manifest(raw_manifest)
     except (*NETWORK_REQUEST_ERRORS, RuntimeError, ValueError, json.JSONDecodeError) as exc:
         return {

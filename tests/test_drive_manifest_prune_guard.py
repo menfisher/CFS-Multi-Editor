@@ -50,10 +50,12 @@ class SmallerDriveManifestImportTests(unittest.TestCase):
               id INTEGER PRIMARY KEY,
               family_name TEXT NOT NULL DEFAULT '',
               given_name TEXT NOT NULL DEFAULT '',
+              google_contact_id TEXT NOT NULL DEFAULT '',
               photo TEXT NOT NULL DEFAULT '',
               photo_drive_file_id TEXT NOT NULL DEFAULT '',
               photo_sync_revision INTEGER NOT NULL DEFAULT 0,
-              shared_drive_revision INTEGER NOT NULL DEFAULT 0
+              shared_drive_revision INTEGER NOT NULL DEFAULT 0,
+              shared_drive_needs_export INTEGER NOT NULL DEFAULT 0
             );
             CREATE TABLE google_sync_state (
               id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -268,7 +270,7 @@ class SmallerDriveManifestImportTests(unittest.TestCase):
             "assignment_options": [],
         }
 
-    def test_editor_keeps_local_contacts_omitted_from_drive(self) -> None:
+    def test_editor_follows_drive_deletes_for_omitted_contacts(self) -> None:
         omitted = {29, 30}
         manifest = self._overlapping_manifest_omitting(omitted)
         marked_ids: list[int] = []
@@ -286,6 +288,7 @@ class SmallerDriveManifestImportTests(unittest.TestCase):
             patch.object(gss, "mark_contacts_manifest_for_drive_export") as mark_manifest,
             patch.object(gss, "_store_local_sync_revisions"),
             patch.object(gss, "_replace_contact_assignment_options"),
+            patch.object(gss, "collapse_stale_identity_duplicate_contacts", return_value=[]),
             patch.object(gss, "_import_changed_contact_photos_from_google_drive"),
         ):
             result = gss.import_shared_contacts_from_google_drive(
@@ -296,10 +299,12 @@ class SmallerDriveManifestImportTests(unittest.TestCase):
             )
 
         self.assertTrue(result)
-        delete_local.assert_not_called()
-        self.assertEqual(marked_ids, [29, 30])
-        mark_manifest.assert_called_once()
-        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0], 30)
+        self.assertEqual(
+            [call.args[1] for call in delete_local.call_args_list],
+            [29, 30],
+        )
+        self.assertEqual(marked_ids, [])
+        mark_manifest.assert_not_called()
 
     def test_non_editor_still_adopts_small_drive_deletes(self) -> None:
         omitted = {29, 30}

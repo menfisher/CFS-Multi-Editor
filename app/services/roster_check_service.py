@@ -325,9 +325,9 @@ def build_roster_issues(
                 "kind": "drive_renumbered",
                 "fixable": True,
                 "text": (
-                    f"Google Drive still has {_plural(len(remapped), 'contact')} under old IDs "
-                    f"that CFS already has under new IDs: {_sample_labels(remapped)}. "
-                    f"CFS IDs will be published to Drive."
+                    f"Google Drive still has {_plural(len(remapped), 'contact')} under different IDs "
+                    f"than this copy: {_sample_labels(remapped)}. "
+                    f"This copy will follow Drive's contact IDs so every Editor opens the same book."
                 ),
             }
         )

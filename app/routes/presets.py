@@ -250,18 +250,12 @@ def google_connect_settings_page(
         count=str(request.query_params.get("count") or "0"),
     )
     if notice_key == "editor_signed_in_update_available":
-        from app.services.app_update_service import get_app_update_status
-
-        current_version = str(request.query_params.get("current_version") or "").strip()
-        latest_version = str(request.query_params.get("latest_version") or "").strip()
-        if not current_version or not latest_version:
-            status = get_app_update_status()
-            current_version = current_version or str(status.get("current_version") or "unknown")
-            latest_version = latest_version or str(status.get("latest_version") or "unknown")
+        current_version = str(request.query_params.get("current_version") or "").strip() or "unknown"
+        latest_version = str(request.query_params.get("latest_version") or "").strip() or "unknown"
         notice_message = get_notice_message(
             notice_key,
-            current_version=current_version or "unknown",
-            latest_version=latest_version or "unknown",
+            current_version=current_version,
+            latest_version=latest_version,
         )
     context = {
         "notice_key": notice_key,

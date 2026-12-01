@@ -67,6 +67,7 @@
 
   {% if notice_message %}
     {% set update_available_notice = notice_key == "editor_signed_in_update_available" %}
+    {% set editor_signin_notice = notice_key == "editor_signed_in" %}
     {% set persistent_signin_notice = notice_key in [
       "editor_secret_required",
       "editor_secret_invalid",
@@ -77,16 +78,14 @@
     <section
       class="panel google-sync-banner {% if update_available_notice or persistent_signin_notice %}google-sync-banner-warn{% else %}google-sync-banner-info{% endif %}"
       id="google-connect-temporary-notice"
-      {% if not update_available_notice and not persistent_signin_notice %}data-auto-hide-ms="3600"{% endif %}
+      {% if not update_available_notice and not persistent_signin_notice and not editor_signin_notice %}data-auto-hide-ms="3600"{% endif %}
     >
-      <div>{{ notice_message }}</div>
-      {% if update_available_notice %}
-        <p style="margin: 0.65rem 0 0;">
-          <a class="contact-card-button contact-card-button-edit" href="/app-revisions?update_checked=1&amp;notice=app_update_available">
-            Open App Revisions to download update
-          </a>
-        </p>
-      {% endif %}
+      <div data-notice-text>{{ notice_message }}</div>
+      <p style="margin: 0.65rem 0 0;" data-update-available-link {% if not update_available_notice %}hidden{% endif %}>
+        <a class="contact-card-button contact-card-button-edit" href="/app-revisions?update_checked=1&amp;notice=app_update_available">
+          Open App Revisions to download update
+        </a>
+      </p>
     </section>
   {% endif %}
 
@@ -1132,6 +1131,39 @@
       if (noticeCode === "editor_signed_in" || noticeCode === "editor_signed_in_update_available") {
         window.refreshShareContactsNav?.();
       }
+      const hideTemporaryNoticeSoon = () => {
+        if (!temporaryNotice || temporaryNotice.dataset.autoHideMs) return;
+        window.setTimeout(() => {
+          temporaryNotice.style.display = "none";
+        }, 3600);
+      };
+      const checkEditorAppUpdate = async () => {
+        if (noticeCode !== "editor_signed_in") return;
+        try {
+          const response = await fetch("/app-updates/status", { headers: { Accept: "application/json" } });
+          const payload = await response.json();
+          if (!payload || !payload.update_available || !payload.notice_message) {
+            hideTemporaryNoticeSoon();
+            return;
+          }
+          if (!temporaryNotice) return;
+          temporaryNotice.classList.remove("google-sync-banner-info");
+          temporaryNotice.classList.add("google-sync-banner-warn");
+          const textEl = temporaryNotice.querySelector("[data-notice-text]");
+          if (textEl) textEl.textContent = payload.notice_message;
+          const linkWrap = temporaryNotice.querySelector("[data-update-available-link]");
+          if (linkWrap) linkWrap.hidden = false;
+          temporaryNotice.style.display = "";
+          const params = new URLSearchParams(window.location.search);
+          params.set("notice", "editor_signed_in_update_available");
+          if (payload.current_version) params.set("current_version", payload.current_version);
+          if (payload.latest_version) params.set("latest_version", payload.latest_version);
+          window.history.replaceState({}, "", `${window.location.pathname}?${params.toString()}`);
+        } catch (_error) {
+          hideTemporaryNoticeSoon();
+        }
+      };
+      checkEditorAppUpdate();
       if (noticeCode === "editor_lock_stale" && staleModal && !staleModal.open) {
         staleModal.showModal();
       }

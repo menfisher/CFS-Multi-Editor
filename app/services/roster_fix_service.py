@@ -4,7 +4,7 @@ Runs in a background thread for whichever Editor holds the Editor lock. Order:
 
 1. Pull the latest from Google Drive.
 2. Re-run the quick roster check so every step works from fresh ids.
-3. Fix Google Drive (remove deleted contacts, add missing ones).
+3. Match this copy to Drive's contact IDs, then add or remove only true extras.
 4. Re-create CFS contacts that are missing from the owner's Google account.
 5. Tell Share about the known missing, extra, and lost-track contact ids (one
    targeted call).
@@ -274,6 +274,20 @@ def _fix_drive(report: dict) -> list[str]:
     extra = [int(i) for i in report.get("drive_extra_ids") or [] if int(i) > 0]
     if not missing and not extra:
         return []
+    from app.services.google_sync_service import (
+        _ensure_shared_drive_storage,
+        _get_valid_access_token,
+        _drive_load_contacts_manifest_cached,
+        _realign_local_ids_to_drive_if_diverged,
+    )
+
+    _step("Matching this copy's contact IDs to Google Drive")
+    token, _account = _get_valid_access_token()
+    storage = _ensure_shared_drive_storage(token, contact_only=True)
+    manifest = _drive_load_contacts_manifest_cached(token, storage)
+    mapping = _realign_local_ids_to_drive_if_diverged(token, storage, manifest)
+    if mapping:
+        return [f"Google Drive: this copy now uses Drive's IDs for {len(mapping)} contact(s)"]
     parts = []
     if missing:
         parts.append(f"adding {len(missing)}")

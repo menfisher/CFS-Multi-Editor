@@ -1057,6 +1057,27 @@ def _count_pending_shared_contact_exports(conn) -> int:
     return int(row["count"] or 0) if row else 0
 
 
+def _contact_ids_still_pending_drive_publish(conn, contact_ids) -> set[int]:
+    """Contacts this copy created or edited that Drive has not received yet."""
+    ids = {int(contact_id) for contact_id in (contact_ids or []) if int(contact_id or 0) > 0}
+    if not ids:
+        return set()
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(contacts)")}
+    if "shared_drive_needs_export" not in columns:
+        return set()
+    placeholders = ",".join("?" for _ in ids)
+    rows = conn.execute(
+        f"""
+        SELECT id
+        FROM contacts
+        WHERE id IN ({placeholders})
+          AND COALESCE(shared_drive_needs_export, 0) = 1
+        """,
+        tuple(ids),
+    ).fetchall()
+    return {int(row["id"]) for row in rows}
+
+
 def _state_has_pending_drive_export(conn, state: dict | None = None) -> bool:
     state = state or dict(conn.execute("SELECT * FROM google_sync_state WHERE id = 1").fetchone() or {})
     if _count_pending_shared_contact_exports(conn) > 0:
@@ -2265,27 +2286,20 @@ def _signin_sync_blocks_editing(state: dict) -> bool:
 
 
 def _may_drop_same_name_drive_leftovers() -> bool:
-    """Only the desktop Editor may treat a same-name Drive card under another ID as stale.
+    """Never drop a Drive card that is the same person under another ID.
 
-    A phone or pending editor can hold the OLD id for a person the desktop renumbered.
-    If it treated the desktop's new-ID card as the stale one, every phone sync would
-    delete that card from Drive and the roster banner would report it missing again.
+    Drive owns the shared contact numbers. A copy that still holds an old ID must
+    adopt Drive's ID, not delete Drive's file.
     """
-    if _is_mobile_data_root():
-        return False
-    try:
-        return bool(_this_copy_holds_editor_lock())
-    except Exception:  # noqa: BLE001 - never block an export on this check
-        return False
+    return False
 
 
 def _keep_drive_ids_not_in_local_for_incremental_export() -> bool:
     """Incremental patch must not treat unseen Drive IDs as deletes.
 
-    Pending copies never had the whole book. An Editor phone also often has an
-    incomplete copy (People import, skipped Drive pull). Only a full Editor
-    export of the local book should drop leftover Drive IDs. Stale Drive rows
-    for people this copy already has under a new ID are dropped separately.
+    Drive owns the shared list. This copy publishes its own edits; it does not
+    drop Drive contacts it has not seen. True deletes still go out through a
+    full local-book rewrite after IDs already match Drive.
     """
     return True
 
@@ -5289,6 +5303,8 @@ def _patch_shared_contacts_manifest(existing_manifest: dict, conn, contact_ids: 
         conn,
         existing_manifest=existing_manifest,
         refreshed_contact_ids=contact_ids,
+        keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
+        drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
     )
 
 
@@ -5360,6 +5376,8 @@ def _build_patched_contacts_manifest_for_drive_export(
         conn,
         existing_manifest=manifest_source,
         refreshed_contact_ids=patch_ids,
+        keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
+        drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
     )
 
 
@@ -6340,6 +6358,22 @@ def _removed_contact_record_file_names(existing_manifest: dict, manifest_payload
     return sorted(_contact_record_drive_filename(contact_id) for contact_id in removed_ids)
 
 
+def _skip_mass_drive_contact_id_rewrite(conn, existing_manifest: dict, candidate_count: int) -> bool:
+    """Do not delete hundreds of Drive files that are the same people under other IDs."""
+    if not contact_id_space_mismatch_is_large(candidate_count):
+        return False
+    local_name_by_id = {
+        int(row["id"]): _contact_name_identity_key(row["given_name"], row["family_name"])
+        for row in conn.execute("SELECT id, given_name, family_name FROM contacts")
+        if int(row["id"] or 0) > 0
+    }
+    keep_ids, _drop_ids = _drive_renumbered_id_delta(
+        local_name_by_id,
+        _shared_contact_manifest_entries(existing_manifest),
+    )
+    return contact_id_space_mismatch_is_large(len(keep_ids))
+
+
 def _export_contacts_manifest_only_to_google_drive(
     conn,
     access_token: str,
@@ -6363,6 +6397,13 @@ def _export_contacts_manifest_only_to_google_drive(
         if isinstance(item, dict) and _clean(item.get("file_name"))
     }
     removed_files = _removed_contact_record_file_names(existing_manifest, manifest_payload)
+    if _skip_mass_drive_contact_id_rewrite(conn, existing_manifest, len(removed_files)):
+        _LOGGER.warning(
+            "Skipping Drive contact-list rewrite because this copy uses a different ID space "
+            "(%s file(s) would have been replaced).",
+            len(removed_files),
+        )
+        return True
 
     _set_upload_progress(
         conn,
@@ -6488,6 +6529,9 @@ def export_shared_contacts_to_google_drive() -> bool:
             isinstance(existing_manifest, dict)
             and str(existing_manifest.get("format") or "").strip() == "contactsfreeshare.shared_contacts.v2"
         )
+        if manifest_is_v2:
+            _realign_local_ids_to_drive_if_diverged(access_token, storage, existing_manifest)
+            pending_contact_export_count = _count_pending_shared_contact_exports(conn)
         missing_from_drive_ids, leftover_drive_ids = _drive_manifest_membership_delta(
             conn,
             existing_manifest,
@@ -6876,6 +6920,12 @@ def export_shared_contacts_to_google_drive() -> bool:
                     }
                     | set(leftover_file_names)
                 )
+            if _skip_mass_drive_contact_id_rewrite(conn, existing_manifest, len(leftover_file_names)):
+                _LOGGER.warning(
+                    "Skipping delete of %s Drive contact file(s) because this copy uses a different ID space.",
+                    len(leftover_file_names),
+                )
+                leftover_file_names = []
             for file_name in leftover_file_names:
                 _set_upload_progress(
                     conn,
@@ -7056,14 +7106,14 @@ _CONTACT_ID_CHILD_TABLES = (
 _MAX_DRIVE_ID_ADOPTIONS_PER_PASS = 50
 
 
+def contact_id_space_mismatch_is_large(renumbered_count: int) -> bool:
+    """True when this copy's IDs look like a different book than Drive."""
+    return int(renumbered_count or 0) > _MAX_DRIVE_ID_ADOPTIONS_PER_PASS
+
+
 def _should_adopt_drive_contact_ids() -> bool:
-    """Phones and non-Editor copies follow Drive's contact IDs; the desktop Editor leads them."""
-    if _is_mobile_data_root():
-        return True
-    try:
-        return not _this_copy_holds_editor_lock()
-    except Exception:  # noqa: BLE001
-        return False
+    """Every copy follows Drive's contact IDs so Editors open the same book."""
+    return True
 
 
 def _renumber_local_contact(conn, old_id: int, new_id: int) -> bool:
@@ -7083,17 +7133,55 @@ def _renumber_local_contact(conn, old_id: int, new_id: int) -> bool:
     return True
 
 
-def adopt_drive_contact_ids(access_token: str, storage: dict, manifest: dict) -> dict[int, int]:
+def _collision_safe_renumber_contacts(conn, mapping: dict[int, int]) -> dict[int, int]:
+    """Move many contacts onto Drive IDs even when those IDs are already in use locally."""
+    mapping = {
+        int(old_id): int(new_id)
+        for old_id, new_id in (mapping or {}).items()
+        if int(old_id or 0) > 0 and int(new_id or 0) > 0 and int(old_id) != int(new_id)
+    }
+    if not mapping:
+        return {}
+    target_ids = set(mapping.values())
+    source_ids = set(mapping.keys())
+    occupying = {
+        int(row["id"])
+        for row in conn.execute("SELECT id FROM contacts").fetchall()
+        if int(row["id"] or 0) in target_ids
+    }
+    blockers = occupying - source_ids
+    max_id = int((conn.execute("SELECT MAX(id) AS m FROM contacts").fetchone() or {"m": 0})["m"] or 0)
+    temp_base = max([max_id, *target_ids, *source_ids]) + 1
+    parked: dict[int, int] = {}
+    for old_id in list(source_ids) + sorted(blockers):
+        temp_id = temp_base
+        temp_base += 1
+        if _renumber_local_contact(conn, old_id, temp_id):
+            parked[old_id] = temp_id
+    applied: dict[int, int] = {}
+    for old_id, new_id in mapping.items():
+        temp_id = parked.get(old_id)
+        if temp_id and _renumber_local_contact(conn, temp_id, new_id):
+            applied[old_id] = new_id
+    return applied
+
+
+def adopt_drive_contact_ids(
+    access_token: str,
+    storage: dict,
+    manifest: dict,
+    *,
+    allow_large: bool = False,
+) -> dict[int, int]:
     """Renumber local contacts to the ID Drive uses for the same person.
 
-    The desktop Editor owns contact IDs. A phone that imported a person from Google,
-    or that kept an old ID after the desktop restored the card, would otherwise stay
-    in a different ID space and fight the desktop over the Drive list forever.
+    Drive owns the shared numbering. Every Editor copy, phone, and non-Editor copy
+    follows those IDs on sign-in. allow_large remumbers a whole book onto Drive
+    when this computer never shared Drive's ID space.
 
     A pair is matched on the Google contact id carried in the Drive list (or, for older
     list entries without it, one-to-one on the name and then verified against the Drive
-    record's Google contact id). Neither ID may exist on the other side.
-    Returns {old local id: new id}.
+    record's Google contact id). Returns {old local id: new id}.
     """
     entries = _shared_contact_manifest_entries(manifest)
     if not entries:
@@ -7106,14 +7194,14 @@ def adopt_drive_contact_ids(access_token: str, storage: dict, manifest: dict) ->
         remote_ids = {int(item["id"]) for item in entries}
         remote_by_name: dict[tuple[str, str], list[dict]] = {}
         for item in entries:
-            if int(item["id"]) in local_ids:
+            if not allow_large and int(item["id"]) in local_ids:
                 continue
             key = _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
             if key != ("", ""):
                 remote_by_name.setdefault(key, []).append(item)
         local_by_name: dict[tuple[str, str], list[dict]] = {}
         for row in local_rows:
-            if int(row["id"]) in remote_ids:
+            if not allow_large and int(row["id"]) in remote_ids:
                 continue
             key = _contact_name_identity_key(row["given_name"], row["family_name"])
             if key != ("", ""):
@@ -7137,6 +7225,8 @@ def adopt_drive_contact_ids(access_token: str, storage: dict, manifest: dict) ->
     for google_id, remote_items in remote_by_google.items():
         local_items = local_by_google.get(google_id) or []
         if len(remote_items) == 1 and len(local_items) == 1:
+            if int(local_items[0]["id"]) == int(remote_items[0]["id"]):
+                continue
             pairs.append((local_items[0], remote_items[0], True))
             paired_local.add(int(local_items[0]["id"]))
             paired_remote.add(int(remote_items[0]["id"]))
@@ -7147,21 +7237,25 @@ def adopt_drive_contact_ids(access_token: str, storage: dict, manifest: dict) ->
             continue
         if int(remote_items[0]["id"]) in paired_remote or int(local_items[0]["id"]) in paired_local:
             continue
+        if int(remote_items[0]["id"]) == int(local_items[0]["id"]):
+            continue
         pairs.append((local_items[0], remote_items[0], False))
     if not pairs:
         return {}
-    if len(pairs) > _MAX_DRIVE_ID_ADOPTIONS_PER_PASS:
+    if not allow_large and len(pairs) > _MAX_DRIVE_ID_ADOPTIONS_PER_PASS:
         _LOGGER.warning(
             "Not renumbering %d contacts to Drive IDs: that many differences looks like a "
             "different ID space, not a few restored cards.",
             len(pairs),
         )
         return {}
-    mapping: dict[int, int] = {}
+    planned: dict[int, int] = {}
     file_cache: dict[str, dict] = {}
     for local_row, remote_item, matched_on_list in pairs:
         local_google_id = _clean(local_row.get("google_contact_id"))
         if not local_google_id:
+            continue
+        if int(local_row["id"]) == int(remote_item["id"]):
             continue
         if not matched_on_list:
             remote_row = _load_shared_contact_row_from_drive(
@@ -7169,17 +7263,69 @@ def adopt_drive_contact_ids(access_token: str, storage: dict, manifest: dict) ->
             )
             if _clean(remote_row.get("google_contact_id")) != local_google_id:
                 continue
-        with get_connection() as conn:
-            if _renumber_local_contact(conn, int(local_row["id"]), int(remote_item["id"])):
-                conn.commit()
-                mapping[int(local_row["id"])] = int(remote_item["id"])
+        planned[int(local_row["id"])] = int(remote_item["id"])
+    mapping: dict[int, int] = {}
+    with get_connection() as conn:
+        if allow_large:
+            mapping = _collision_safe_renumber_contacts(conn, planned)
+        else:
+            for old_id, new_id in planned.items():
+                if _renumber_local_contact(conn, old_id, new_id):
+                    mapping[old_id] = new_id
+        if mapping:
+            conn.commit()
     if mapping:
         _LOGGER.info(
             "Renumbered %d local contact(s) to match Drive: %s",
             len(mapping),
-            ", ".join(f"{old}->{new}" for old, new in sorted(mapping.items())),
+            ", ".join(f"{old}->{new}" for old, new in sorted(mapping.items())[:20]),
         )
     return mapping
+
+
+def _realign_local_ids_to_drive_if_diverged(access_token: str, storage: dict, manifest: dict) -> dict[int, int]:
+    """Renumber this copy onto Drive's IDs whenever the same people use different numbers.
+
+    Drive is the shared book. Publishing local IDs would rewrite that book for every
+    other Editor. MeetingData and other datasets can still upload.
+    """
+    entries = _shared_contact_manifest_entries(manifest)
+    if not entries:
+        return {}
+    with get_connection() as conn:
+        local_name_by_id = {
+            int(row["id"]): _contact_name_identity_key(row["given_name"], row["family_name"])
+            for row in conn.execute("SELECT id, given_name, family_name FROM contacts")
+            if int(row["id"] or 0) > 0
+        }
+    keep_ids, _drop_ids = _drive_renumbered_id_delta(local_name_by_id, entries)
+    if not keep_ids:
+        return {}
+    _LOGGER.warning(
+        "Local contact IDs do not match Drive for %s contacts. "
+        "Renumbering this copy to follow Drive instead of rewriting the shared list.",
+        len(keep_ids),
+    )
+    mapping = adopt_drive_contact_ids(access_token, storage, manifest, allow_large=True)
+    _clear_drive_export_flags_after_id_adoption(mapping)
+    return mapping
+
+
+def _clear_drive_export_flags_after_id_adoption(mapping: dict[int, int]) -> None:
+    """Adopted Drive IDs are already on Drive; do not queue them for a rewrite."""
+    new_ids = [int(contact_id) for contact_id in (mapping or {}).values() if int(contact_id or 0) > 0]
+    if not new_ids:
+        return
+    with get_connection() as conn:
+        columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(contacts)")}
+        if "shared_drive_needs_export" not in columns:
+            return
+        placeholders = ",".join("?" for _ in new_ids)
+        conn.execute(
+            f"UPDATE contacts SET shared_drive_needs_export = 0 WHERE id IN ({placeholders})",
+            tuple(new_ids),
+        )
+        conn.commit()
 
 
 def _adopt_drive_contact_ids_if_follower(access_token: str, storage: dict, manifest: dict) -> dict[int, int]:
@@ -7187,7 +7333,9 @@ def _adopt_drive_contact_ids_if_follower(access_token: str, storage: dict, manif
     if not _should_adopt_drive_contact_ids():
         return {}
     try:
-        return adopt_drive_contact_ids(access_token, storage, manifest)
+        mapping = adopt_drive_contact_ids(access_token, storage, manifest, allow_large=True)
+        _clear_drive_export_flags_after_id_adoption(mapping)
+        return mapping
     except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error) as exc:
         _LOGGER.warning("Could not match local contact IDs to Drive: %s", exc)
         return {}
@@ -7288,14 +7436,30 @@ def import_shared_contacts_from_google_drive(
     remote_ids = {int(item["id"]) for item in remote_contacts}
     if _drive_manifest_has_foreign_id_space(local_revision_by_id, remote_ids):
         _LOGGER.warning(
-            "Skipped Drive shared-contacts import because none of %s local contact IDs "
-            "appear in the Drive manifest (%s entries). Keeping local contacts.",
+            "Local contact IDs do not overlap Drive's list (%s local, %s Drive). "
+            "Renumbering this copy to follow Drive.",
             local_contact_count,
             len(remote_contacts),
         )
-        if remote_contacts_revision > 0:
-            _store_local_sync_revisions(contacts_sync_revision=remote_contacts_revision)
-        return True
+        mapping = _realign_local_ids_to_drive_if_diverged(token, resolved_storage, payload)
+        if not mapping:
+            if remote_contacts_revision > 0:
+                _store_local_sync_revisions(contacts_sync_revision=remote_contacts_revision)
+            return True
+        with get_connection() as conn:
+            local_rows = conn.execute(
+                """
+                SELECT id, shared_drive_revision, family_name, given_name
+                FROM contacts
+                """
+            ).fetchall()
+            local_revision_by_id = {
+                int(row["id"]): int(row["shared_drive_revision"] or 0) for row in local_rows
+            }
+            local_name_by_id = {
+                int(row["id"]): _contact_name_identity_key(row["given_name"], row["family_name"])
+                for row in local_rows
+            }
     # Only Drive-ahead contacts need import. Local-ahead mismatches used to be counted
     # every sign-in, then skipped without updating revisions, so the same set (e.g. 162)
     # kept reappearing forever.
@@ -7326,10 +7490,7 @@ def import_shared_contacts_from_google_drive(
             ", ".join(str(contact_id) for contact_id in sorted(keep_renumbered_ids)[:20]),
         )
         removed_contact_ids -= keep_renumbered_ids
-        if _this_copy_holds_editor_lock():
-            for contact_id in sorted(keep_renumbered_ids):
-                mark_contact_for_drive_export(contact_id)
-            mark_contacts_manifest_for_drive_export()
+        _realign_local_ids_to_drive_if_diverged(token, resolved_storage, payload)
     if _drive_manifest_should_preserve_local_contacts(local_contact_count, len(remote_contacts)):
         _LOGGER.warning(
             "Keeping %s local contacts instead of adopting a much smaller Drive list (%s).",
@@ -7346,18 +7507,19 @@ def import_shared_contacts_from_google_drive(
             local_contact_count,
         )
         removed_contact_ids = set()
-    elif removed_contact_ids and _this_copy_holds_editor_lock():
-        # This Editor copy is the source of truth. A later phone/pending-editor
-        # Drive write can omit contacts we just imported. Keep them and put them
-        # back on Drive instead of deleting them on sign-in.
-        _LOGGER.warning(
-            "Keeping %s local contact(s) omitted from Drive because this Editor copy is the source of truth.",
-            len(removed_contact_ids),
-        )
-        for contact_id in sorted(removed_contact_ids):
-            mark_contact_for_drive_export(contact_id)
-        mark_contacts_manifest_for_drive_export()
-        removed_contact_ids = set()
+    elif removed_contact_ids:
+        with get_connection() as conn:
+            pending_ids = _contact_ids_still_pending_drive_publish(conn, removed_contact_ids)
+        if pending_ids:
+            _LOGGER.warning(
+                "Keeping %s local contact(s) omitted from Drive because they have not been "
+                "published yet.",
+                len(pending_ids),
+            )
+            for contact_id in sorted(pending_ids):
+                mark_contact_for_drive_export(contact_id)
+            mark_contacts_manifest_for_drive_export()
+            removed_contact_ids -= pending_ids
 
     # A photo uploaded on the phone can lose the whole-contact revision race against an
     # edit made here, so adopt Drive photos with a higher photo revision on their own.
@@ -9677,12 +9839,17 @@ def export_shared_data_to_google_drive() -> bool:
         conn.commit()
 
     contacts_complete = True
+    contacts_error: Exception | None = None
     if settings_needed:
         export_shared_settings_to_google_drive()
     if book_layouts_needed:
         export_book_layouts_to_google_drive()
     if contacts_manifest_needed or contact_export_needed:
-        contacts_complete = export_shared_contacts_to_google_drive()
+        try:
+            contacts_complete = export_shared_contacts_to_google_drive()
+        except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error) as exc:
+            contacts_complete = False
+            contacts_error = exc
     if meetingdata_needed:
         export_shared_meetingdata_to_google_drive()
     if field_list_needed:
@@ -9705,6 +9872,8 @@ def export_shared_data_to_google_drive() -> bool:
             _clear_pending_changes_list_drive_export(conn)
         drive_work_remaining = _state_has_pending_drive_export(conn)
         conn.commit()
+    if contacts_error is not None:
+        raise contacts_error
     return contacts_complete and not drive_work_remaining
 
 

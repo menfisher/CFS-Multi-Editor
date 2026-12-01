@@ -256,7 +256,7 @@ class PendingEditsUploadPerformanceTests(unittest.TestCase):
         self.assertEqual({item["id"] for item in patched["contacts"]}, {1, 9001})
         self.assertIn(9001, {item["id"] for item in replaced["contacts"]})
 
-    def test_only_desktop_editor_may_drop_same_name_leftovers(self) -> None:
+    def test_no_copy_may_drop_same_name_drive_leftovers(self) -> None:
         from app.services import google_sync_service as gss
 
         with patch.object(gss, "_is_mobile_data_root", return_value=True):
@@ -270,7 +270,7 @@ class PendingEditsUploadPerformanceTests(unittest.TestCase):
             patch.object(gss, "_is_mobile_data_root", return_value=False),
             patch.object(gss, "_this_copy_holds_editor_lock", return_value=True),
         ):
-            self.assertTrue(gss._may_drop_same_name_drive_leftovers())
+            self.assertFalse(gss._may_drop_same_name_drive_leftovers())
 
     def test_keep_local_manifest_drops_same_name_drive_leftover(self) -> None:
         existing = {
