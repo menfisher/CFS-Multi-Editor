@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.269",
+      "version": "1.270",
       "date_display": "12/1/2026",
+      "description": "Fix automatically now continues if Google sign-in expires mid-job, and treats nickname variants as the same person instead of adding and removing them."
+    },
+    {
+      "date_display": "12/1/2026",
+      "version": "1.269",
       "description": "Every Editor now follows Google Drive's contact IDs on sign-in, so one copy cannot rewrite the shared list for everyone else. Sign-in still warns when a newer app version is available."
     },
     {
