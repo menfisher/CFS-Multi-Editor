@@ -55,7 +55,7 @@ APP_BASE_URL = os.getenv("APP_BASE_URL", "http://127.0.0.1:8080").rstrip("/")
 PUBLIC_WEB_URL = os.getenv("PUBLIC_WEB_URL", APP_BASE_URL).rstrip("/")
 
 # Bumped when frontend import/progress UI changes — visible in footer and browser console.
-UI_BUILD_TAG = "card-repair-status-2026-10-27"
+UI_BUILD_TAG = "paused-import-retry-2026-12-01"
 
 GOOGLE_CLIENT_ID = os.getenv("GOOGLE_CLIENT_ID", "")
 GOOGLE_CLIENT_SECRET = os.getenv("GOOGLE_CLIENT_SECRET", "")

@@ -196,7 +196,7 @@
                                     class="btn waves-effect waves-light shared-action-retry"
                                     :class="{disabled: isSharedRetryLocked(group)}"
                                     @click.stop.prevent="syncSharedRecipientGroup(group)"
-                                    title="Retry server push or manual import fallback"
+                                    :title="isSharedImportPaused_(group) ? 'Import stalled. Hit Retry to continue.' : 'Retry server push or manual import fallback'"
                                     aria-label="Retry push"
                                 >
                                     <i class="material-icons" :class="{'sync-rotating': sharedImportBusy(group)}">refresh</i>

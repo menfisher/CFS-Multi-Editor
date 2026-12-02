@@ -7,7 +7,7 @@ Runs in a background thread for whichever Editor holds the Editor lock. Order:
 3. Match this copy to Drive's contact IDs, then add or remove only true extras.
 4. Re-create CFS contacts that are missing from the owner's Google account.
 5. Tell Share about the known missing, extra, and lost-track contact ids (one
-   targeted call).
+   targeted call), then wait until those ids show up in Share's mapping list.
 6. If a recipient still has lost-track cards, fix only that recipient. Do not
    download every recipient's shared group.
 7. Re-check the id lists (and only the recipients that were card-fixed) and
@@ -55,11 +55,16 @@ from app.services.google_sync_service import (
 )
 from app.services.roster_check_service import (
     _load_saved_report,
+    _roster_person_key,
     _save_report,
     drive_true_extra_and_missing_ids,
     refresh_share_roster_check,
 )
-from app.services.share_sync_service import fix_share_recipient_cards, sync_share_app_contact_changes
+from app.services.share_sync_service import (
+    fetch_share_roster_status,
+    fix_share_recipient_cards,
+    sync_share_app_contact_changes,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,6 +72,8 @@ MAX_FIX_ROUNDS = 8
 MAX_BUSY_WAITS = 20
 BUSY_WAIT_SECONDS = 3.0
 PARTIAL_WAIT_SECONDS = 20.0
+MAPPING_WAIT_SECONDS = 90.0
+MAPPING_POLL_SECONDS = 3.0
 IMPORT_CHUNK = 50
 
 _LOCK = threading.Lock()
@@ -346,10 +353,57 @@ def _fix_drive(report: dict) -> list[str]:
     return lines
 
 
+def _bind_google_extras_onto_missing(report: dict) -> tuple[list[int], list[str]]:
+    """Point CFS at the live Google extra when the names match one-to-one.
+
+    Clearing google_contact_id and creating a new person is what split Bible, Keith
+    and Scarborough, Matt. Bind the extra that already exists instead.
+    """
+    missing_ids = [int(i) for i in report.get("google_missing_ids") or [] if int(i) > 0]
+    missing_names = [str(name).strip() for name in report.get("google_missing") or []]
+    extras = report.get("google_extra_people") or []
+    if not missing_ids or len(missing_ids) != len(missing_names) or not extras:
+        return missing_ids, []
+    extra_by_key: dict[str, list[dict]] = {}
+    for item in extras:
+        if not isinstance(item, dict):
+            continue
+        key = _roster_person_key(item.get("name") or "")
+        if key:
+            extra_by_key.setdefault(key, []).append(item)
+    remaining: list[int] = []
+    bound_ids: list[str] = []
+    with get_connection() as conn:
+        for contact_id, name in zip(missing_ids, missing_names):
+            matches = extra_by_key.get(_roster_person_key(name)) or []
+            live_id = str((matches[0] or {}).get("id") or "").strip() if len(matches) == 1 else ""
+            if not live_id.startswith("people/"):
+                remaining.append(contact_id)
+                continue
+            conn.execute(
+                "UPDATE contacts SET google_contact_id = ?, etag = '' WHERE id = ?",
+                (live_id, contact_id),
+            )
+            bound_ids.append(live_id)
+        conn.commit()
+    return remaining, bound_ids
+
+
 def _fix_google_missing(report: dict) -> list[str]:
-    ids = [int(i) for i in report.get("google_missing_ids") or [] if int(i) > 0]
-    if not ids:
-        return []
+    remaining_ids, bound_ids = _bind_google_extras_onto_missing(report)
+    lines: list[str] = []
+    if bound_ids:
+        lines.append(
+            f"Owner Google: linked {len(bound_ids)} contact(s) that already existed under another id"
+        )
+        try:
+            owner = str((get_google_sync_summary().get("account") or {}).get("email") or "")
+            if owner:
+                _schedule_share_app_contact_sync(owner, bound_ids)
+        except Exception:  # noqa: BLE001
+            _LOGGER.exception("Share update after binding live Google ids failed")
+    if not remaining_ids:
+        return lines
     with get_connection() as conn:
         unuploaded = int(
             conn.execute("SELECT COUNT(*) AS n FROM contacts WHERE COALESCE(google_contact_id, '') = ''").fetchone()["n"]
@@ -359,18 +413,19 @@ def _fix_google_missing(report: dict) -> list[str]:
         )
     if unuploaded or pending:
         _note("Skipped re-adding contacts to Google: other changes are waiting for Upload. Upload first, then run the fix again.")
-        return []
+        return lines
     _step("Adding missing contacts back to the owner's Google account")
-    placeholders = ",".join("?" for _ in ids)
+    placeholders = ",".join("?" for _ in remaining_ids)
     with get_connection() as conn:
         conn.execute(
             f"UPDATE contacts SET google_contact_id = '', etag = '' WHERE id IN ({placeholders})",
-            tuple(ids),
+            tuple(remaining_ids),
         )
         _queue_unuploaded_local_contacts(conn)
         conn.commit()
     created = upload_google_contacts(finish_progress=True)
-    return [f"Owner Google: re-added {int(created or len(ids))} contact(s) that were missing"]
+    lines.append(f"Owner Google: re-added {int(created or len(remaining_ids))} contact(s) that were missing")
+    return lines
 
 
 _LOST_TRACK_NAME_KEYS = ("adopt", "linked_elsewhere", "wrong_card", "not_in_group")
@@ -462,6 +517,66 @@ def _fix_share_mappings(report: dict, owner_email: str) -> list[str]:
         return []
     _drop_missing_card_names_from_saved_report(named_missing)
     return [f"Share: asked to update {len(ids)} contact(s) that were missing or out of date"]
+
+
+def _maps_from_roster_status(payload: dict | None) -> dict[str, set[str]]:
+    body = payload.get("result") if isinstance((payload or {}).get("result"), dict) else payload
+    recipients = (body or {}).get("recipients") if isinstance(body, dict) else None
+    maps: dict[str, set[str]] = {}
+    if not isinstance(recipients, list):
+        return maps
+    for item in recipients:
+        if not isinstance(item, dict):
+            continue
+        email = str(item.get("email") or "").strip().lower()
+        if not email:
+            continue
+        maps[email] = {
+            str(person_id).strip()
+            for person_id in (item.get("owner_person_ids") or [])
+            if str(person_id).strip()
+        }
+    return maps
+
+
+def _missing_ids_by_email(report: dict) -> dict[str, set[str]]:
+    wanted: dict[str, set[str]] = {}
+    for item in report.get("recipients") or []:
+        email = str((item or {}).get("email") or "").strip().lower()
+        ids = {
+            str(person_id).strip()
+            for person_id in ((item or {}).get("missing_person_ids") or [])
+            if str(person_id).strip()
+        }
+        if email and ids:
+            wanted[email] = ids
+    return wanted
+
+
+def _wait_for_share_mappings(owner_email: str, wanted_by_email: dict[str, set[str]]) -> dict[str, set[str]]:
+    """Poll Share until the missing person ids are mapped, or give up."""
+    if not wanted_by_email:
+        return {}
+    remaining = {email: set(ids) for email, ids in wanted_by_email.items() if ids}
+    deadline = time.time() + MAPPING_WAIT_SECONDS
+    while remaining and time.time() < deadline:
+        payload = fetch_share_roster_status(owner_email)
+        if not payload or payload.get("ok") is False:
+            return remaining
+        maps = _maps_from_roster_status(payload)
+        remaining = {
+            email: ids - maps.get(email, set())
+            for email, ids in wanted_by_email.items()
+            if ids - maps.get(email, set())
+        }
+        if not remaining:
+            return {}
+        names = ", ".join(sorted(remaining))
+        count = sum(len(ids) for ids in remaining.values())
+        left = int(max(deadline - time.time(), 0))
+        _step(f"Waiting for Share to add {count} contact(s) for {names} ({left}s)")
+        _sleep(MAPPING_POLL_SECONDS)
+    return remaining
 
 
 def _recipient_has_card_drift(card: dict) -> bool:
@@ -630,6 +745,15 @@ def _run_fix() -> None:
             # push job, and Share then refuses the card fix until that job ends.
             lines += _fix_share_cards(report, owner_email)
         lines += _fix_share_mappings(report, owner_email)
+        mapping_missing = _missing_ids_by_email(report)
+        if mapping_missing:
+            _step("Waiting for Share to add the missing contact(s)")
+            still_missing = _wait_for_share_mappings(owner_email, mapping_missing)
+            if still_missing:
+                who = ", ".join(sorted(still_missing))
+                note = f"Share has not added the missing contact(s) for {who} yet"
+                lines.append(note)
+                _note(note)
 
         _step("Final check")
         final = refresh_share_roster_check(deep=False, deep_emails=card_targets or None)

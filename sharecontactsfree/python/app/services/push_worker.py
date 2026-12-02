@@ -296,8 +296,21 @@ _TRANSIENT_ERROR_MARKERS = (
 MAX_TRANSIENT_ERROR_RETRIES = 6
 # After a group makes no progress for this many runs it is parked, not retried forever.
 MAX_NO_PROGRESS_RUNS = 3
+# Billed job-seconds with no cursor/photo/count change before an in-progress
+# import is parked. Stops Cloud Scheduler from holding /api/cfs/kick open for
+# ~200s every 4 minutes all day when a pass is stuck but still heartbeating.
+MAX_NO_PROGRESS_WORK_SECONDS = int(os.getenv("SHARE_NO_PROGRESS_WORK_SECONDS", "600"))
 PARKED_RETRY_SECONDS = 6 * 3600
 SNAPSHOT_REFRESH_COOLDOWN_SECONDS = 1800
+PAUSED_IMPORT_STATUS = "Paused — import stalled. Hit Retry to continue."
+_IMPORT_PARK_FIELDS = (
+    "importParkedAt",
+    "importParkedActual",
+    "noProgressWorkSeconds",
+    "importProgressFingerprint",
+    "importLastProgressAt",
+    "noProgressRuns",
+)
 
 
 def _is_transient_error_status(status: str) -> bool:
@@ -313,11 +326,10 @@ def _group_is_short(group: dict) -> bool:
 
 
 def _import_is_parked(group: dict) -> bool:
-    """True when recent runs made no progress on this short group.
+    """True when this group is cooling down after no-progress or watchdog parking.
 
-    A group whose saved snapshot cannot supply the missing card used to be
-    re-queued forever, holding up that recipient's card fix. The card fix
-    creates the missing card itself, so the import step waits and tries again later.
+    Applies to short finished groups and to in-progress Importing/Photos rows.
+    Retry clears the park; after PARKED_RETRY_SECONDS the scheduler may try again.
     """
     parked_at = float(group.get("importParkedAt") or 0)
     if parked_at <= 0:
@@ -325,6 +337,104 @@ def _import_is_parked(group: dict) -> bool:
     if int(group.get("importParkedActual") or -1) != int(group.get("actualCount") or 0):
         return False
     return (time.time() - parked_at) < PARKED_RETRY_SECONDS
+
+
+def clear_import_park_fields(group: dict) -> bool:
+    """Lift a no-progress park so Retry can enqueue again. Returns True if cleared."""
+    changed = False
+    for key in _IMPORT_PARK_FIELDS:
+        if key in group:
+            group.pop(key, None)
+            changed = True
+    return changed
+
+
+def _import_progress_fingerprint(group: dict) -> list:
+    return [
+        int(group.get("importCursor") or 0),
+        int(group.get("photoDoneCount") or 0),
+        int(group.get("actualCount") or 0),
+        len(list(group.get("retryIndexes") or [])),
+        len(list(group.get("photoPendingIndexes") or [])),
+        len(list(group.get("photoRetryIndexes") or [])),
+        str(group.get("importPhase") or ""),
+    ]
+
+
+def _load_shared_group(
+    recipient_email: str, owner: str, resource_name: str
+) -> tuple[dict, list, dict | None]:
+    data = db.get_app_data(recipient_email) or {}
+    groups = list(data.get("sharedGroups") or [])
+    target = next(
+        (
+            g
+            for g in groups
+            if g.get("owner") == owner and g.get("resourceName") == resource_name
+        ),
+        None,
+    )
+    return data, groups, target
+
+
+def _mark_group_import_paused(target: dict, reason: str) -> None:
+    target["importParkedAt"] = time.time()
+    target["importParkedActual"] = int(target.get("actualCount") or 0)
+    target["noProgressWorkSeconds"] = 0
+    target["status"] = PAUSED_IMPORT_STATUS
+    target["pushStatus"] = PAUSED_IMPORT_STATUS
+    logger.warning(
+        "Parked import for %s: %s",
+        target.get("resourceName") or "",
+        reason,
+    )
+
+
+def _park_group_import(
+    recipient_email: str, owner: str, resource_name: str, reason: str
+) -> bool:
+    data, groups, target = _load_shared_group(recipient_email, owner, resource_name)
+    if target is None:
+        return False
+    _mark_group_import_paused(target, reason)
+    data["sharedGroups"] = groups
+    db.save_app_data(recipient_email, data)
+    return True
+
+
+def _note_import_work(
+    recipient_email: str, owner: str, resource_name: str, work_seconds: float
+) -> str:
+    """Park an in-progress group after too much billed time with no visible progress.
+
+    Returns "parked", "progress", or "".
+    """
+    if work_seconds <= 0:
+        return ""
+    data, groups, target = _load_shared_group(recipient_email, owner, resource_name)
+    if target is None:
+        return ""
+    fingerprint = _import_progress_fingerprint(target)
+    previous = target.get("importProgressFingerprint")
+    if previous != fingerprint:
+        target["importProgressFingerprint"] = fingerprint
+        target["noProgressWorkSeconds"] = 0
+        target["importLastProgressAt"] = time.time()
+        data["sharedGroups"] = groups
+        db.save_app_data(recipient_email, data)
+        return "progress"
+    elapsed = float(target.get("noProgressWorkSeconds") or 0) + float(work_seconds)
+    target["noProgressWorkSeconds"] = elapsed
+    if elapsed >= MAX_NO_PROGRESS_WORK_SECONDS:
+        _mark_group_import_paused(
+            target, f"no progress after {elapsed:.0f}s of billed work"
+        )
+        data["sharedGroups"] = groups
+        db.save_app_data(recipient_email, data)
+        return "parked"
+    data["sharedGroups"] = groups
+    db.save_app_data(recipient_email, data)
+    return ""
 
 
 def _transient_error_is_retryable(group: dict) -> bool:
@@ -355,6 +465,8 @@ def _group_needs_import_job(group: dict, recipient_email: str) -> bool:
             return False
         return not _jobs_say_owner_group_gone(group, recipient_email)
     if status.startswith(("Ready", "Waiting")):
+        return False
+    if _import_is_parked(group):
         return False
     if _jobs_say_owner_group_gone(group, recipient_email):
         return False
@@ -643,8 +755,29 @@ def _job_is_stalled(job_id: int, *, now: float | None = None) -> bool:
     return (current - stamped) >= float(WATCHDOG_STALL_SECONDS)
 
 
-def _abandon_watchdog_job(job_id: int, thread: threading.Thread) -> dict[str, Any]:
+def _abandon_watchdog_job(
+    job_id: int, thread: threading.Thread, *, work_seconds: float = 0
+) -> dict[str, Any]:
     _abandoned_jobs[job_id] = thread
+    job = db.get_push_job(job_id) or {}
+    if str(job.get("job_type") or "") == "full_group" and work_seconds > 0:
+        parked = _note_import_work(
+            str(job.get("recipient_email") or ""),
+            str(job.get("owner") or ""),
+            str(job.get("resource_name") or ""),
+            work_seconds,
+        )
+        if parked == "parked":
+            db.update_push_job(
+                job_id,
+                status="done",
+                last_error="parked: no import progress",
+            )
+            return {
+                "job_id": job_id,
+                "status": "done",
+                "reason": "no_progress_parked",
+            }
     stalled = _job_is_stalled(job_id)
     if not stalled:
         # Still uploading. Requeue for the next kick/scheduler slice without
@@ -665,6 +798,12 @@ def _abandon_watchdog_job(job_id: int, thread: threading.Thread) -> dict[str, An
     )
     logger.error("push job %s watchdog timeout (strike %s)", job_id, strikes)
     if strikes >= MAX_WATCHDOG_STRIKES:
+        _park_group_import(
+            str(job.get("recipient_email") or ""),
+            str(job.get("owner") or ""),
+            str(job.get("resource_name") or ""),
+            f"watchdog strike {strikes}",
+        )
         db.update_push_job(job_id, status="error", last_error=msg[:500])
         return {"job_id": job_id, "status": "error", "reason": "watchdog_timeout"}
     db.update_push_job(job_id, requeue=True, last_error=msg[:500])
@@ -688,9 +827,12 @@ def _run_job_with_watchdog(
             # Prior slice is still uploading. Wait for this request's budget
             # rather than starting a second worker or spinning.
             wait_for = float(wall_seconds or MAX_JOB_HARD_SECONDS)
+            waited_from = time.monotonic()
             prev.join(max(1.0, wait_for))
             if prev.is_alive():
-                return _abandon_watchdog_job(job_id, prev)
+                return _abandon_watchdog_job(
+                    job_id, prev, work_seconds=time.monotonic() - waited_from
+                )
             _abandoned_jobs.pop(job_id, None)
             current = db.get_push_job(job_id) or {}
             if current.get("status") in ("done", "error"):
@@ -718,11 +860,14 @@ def _run_job_with_watchdog(
     join_seconds = _watchdog_join_seconds(wall_seconds)
     max_wait = min(float(wall_seconds or join_seconds), 280.0)
     deadline = time.monotonic() + max(1.0, max_wait)
+    waited_from = time.monotonic()
     while thread.is_alive() and time.monotonic() < deadline:
         thread.join(min(15.0, max(0.1, deadline - time.monotonic())))
 
     if thread.is_alive():
-        return _abandon_watchdog_job(job_id, thread)
+        return _abandon_watchdog_job(
+            job_id, thread, work_seconds=time.monotonic() - waited_from
+        )
 
     _watchdog_strikes.pop(job_id, None)
     if "exc" in holder:
@@ -1100,12 +1245,25 @@ def _prepare_group_for_retry(
                 target.get("memberCount"),
             )
             return "parked"
-    elif not _group_is_short(target) and (
-        target.get("noProgressRuns")
-        or target.get("transientErrorRetries")
-        or target.get("importParkedAt")
+    elif (
+        settled
+        and not _group_is_short(target)
+        and (
+            target.get("noProgressRuns")
+            or target.get("transientErrorRetries")
+            or target.get("importParkedAt")
+        )
     ):
-        for key in ("noProgressRuns", "transientErrorRetries", "importParkedAt", "importParkedActual", "lastRunActual"):
+        for key in (
+            "noProgressRuns",
+            "transientErrorRetries",
+            "importParkedAt",
+            "importParkedActual",
+            "lastRunActual",
+            "noProgressWorkSeconds",
+            "importProgressFingerprint",
+            "importLastProgressAt",
+        ):
             target.pop(key, None)
         changed = True
 
@@ -1164,6 +1322,7 @@ def _run_full_group_job(
 
     _mark_recipient_push_running(recipient_email, owner, resource_name)
 
+    started_at = time.time()
     maybe_refresh_staged_shared_contacts_before_import(
         recipient_email=recipient_email,
         owner_email=owner,
@@ -1171,17 +1330,15 @@ def _run_full_group_job(
     )
     _refresh_staged_then_backfill_photos(recipient_email, owner, resource_name)
 
-    started_at = time.time()
     wall_seconds = _current_job_wall_seconds(wall_seconds_limit)
     for _ in range(MAX_FULL_GROUP_PASSES):
         if time.time() - started_at >= wall_seconds:
-            db.update_push_job(
-                job_id,
-                requeue=True,
+            return _finish_full_group_slice(
+                job,
+                started_at,
                 last_error="yielding for fair queue",
-                reset_attempts=True,
+                reason="wall_clock",
             )
-            return {"job_id": job_id, "status": "queued", "reason": "wall_clock"}
 
         db.update_push_job(job_id, touch=True)
 
@@ -1218,8 +1375,36 @@ def _run_full_group_job(
 
         time.sleep(0.3)
 
-    db.update_push_job(job_id, requeue=True, last_error="", reset_attempts=True)
-    return {"job_id": job_id, "status": "queued", "reason": "in_progress"}
+    return _finish_full_group_slice(job, started_at, last_error="", reason="in_progress")
+
+
+def _finish_full_group_slice(
+    job: dict[str, Any],
+    started_at: float,
+    *,
+    last_error: str,
+    reason: str,
+) -> dict[str, Any]:
+    """Requeue a yielded import, or park it if billed time produced no progress."""
+    job_id = int(job["id"])
+    parked = _note_import_work(
+        str(job.get("recipient_email") or ""),
+        str(job.get("owner") or ""),
+        str(job.get("resource_name") or ""),
+        time.time() - started_at,
+    )
+    if parked == "parked":
+        db.update_push_job(
+            job_id, status="done", last_error="parked: no import progress"
+        )
+        return {"job_id": job_id, "status": "done", "reason": "no_progress_parked"}
+    db.update_push_job(
+        job_id,
+        requeue=True,
+        last_error=last_error,
+        reset_attempts=True,
+    )
+    return {"job_id": job_id, "status": "queued", "reason": reason}
 
 
 def _run_contact_batch_job(job: dict[str, Any]) -> dict[str, Any]:

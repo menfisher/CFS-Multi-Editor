@@ -490,6 +490,35 @@ class RosterFixRunnerTests(unittest.TestCase):
         self.assertEqual(lines, [])
         upload.assert_not_called()
 
+    def test_google_missing_binds_live_extra_instead_of_creating(self) -> None:
+        from app.database import get_connection
+
+        with get_connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO contacts (id, family_name, given_name, google_contact_id)
+                VALUES (14139, 'Bible', 'Keith', 'people/dead')
+                """
+            )
+            conn.commit()
+        report = {
+            "google_missing_ids": [14139],
+            "google_missing": ["Bible, Keith"],
+            "google_extra_people": [{"id": "people/live", "name": "Bible, Keith"}],
+        }
+        with (
+            patch.object(fix, "upload_google_contacts") as upload,
+            patch.object(fix, "_schedule_share_app_contact_sync") as share,
+            patch.object(fix, "get_google_sync_summary", return_value={"account": {"email": "owner@gmail.com"}}),
+        ):
+            lines = fix._fix_google_missing(report)
+        upload.assert_not_called()
+        share.assert_called_once_with("owner@gmail.com", ["people/live"])
+        self.assertTrue(any("linked" in line for line in lines))
+        with get_connection() as conn:
+            row = conn.execute("SELECT google_contact_id FROM contacts WHERE id = 14139").fetchone()
+        self.assertEqual(row["google_contact_id"], "people/live")
+
     def test_share_mapping_sync_sends_missing_and_stale_ids_once(self) -> None:
         report = {
             "recipients": [
@@ -689,6 +718,43 @@ class RosterFixRunnerTests(unittest.TestCase):
         ), patch.object(fix, "_log_to_edit_list"):
             fix._run_fix()
         self.assertEqual(order[0], "cards")
+
+    def test_wait_for_share_mappings_returns_when_ids_appear(self) -> None:
+        wanted = {"menfisher@gmail.com": {"people/jernigan", "people/morrison"}}
+        replies = [
+            {
+                "ok": True,
+                "result": {
+                    "recipients": [
+                        {
+                            "email": "menfisher@gmail.com",
+                            "owner_person_ids": ["people/other"],
+                        }
+                    ]
+                },
+            },
+            {
+                "ok": True,
+                "result": {
+                    "recipients": [
+                        {
+                            "email": "menfisher@gmail.com",
+                            "owner_person_ids": ["people/jernigan", "people/morrison", "people/other"],
+                        }
+                    ]
+                },
+            },
+        ]
+        with patch.object(fix, "fetch_share_roster_status", side_effect=replies), patch.object(fix, "_sleep"):
+            remaining = fix._wait_for_share_mappings("owner@gmail.com", wanted)
+        self.assertEqual(remaining, {})
+
+    def test_wait_for_share_mappings_stops_when_share_is_unreachable(self) -> None:
+        wanted = {"menfisher@gmail.com": {"people/jernigan"}}
+        with patch.object(fix, "fetch_share_roster_status", return_value=None), patch.object(fix, "_sleep") as sleeper:
+            remaining = fix._wait_for_share_mappings("owner@gmail.com", wanted)
+        self.assertEqual(remaining, wanted)
+        sleeper.assert_not_called()
 
     def test_google_extra_actions_need_editor_lock(self) -> None:
         with patch.object(fix, "is_editing_allowed", return_value=False):

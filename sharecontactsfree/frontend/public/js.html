@@ -288,10 +288,17 @@ let parseSharedImportStatusFraction = function(status){
     return parseSharedStatusFraction(status)
 }
 
+let isSharedImportPaused_ = function(group){
+    return String((group && group.status) || "").startsWith("Paused")
+}
+
 let formatSharedStatusLabel = function(group){
     let status = String((group && group.status) || "")
     if (!status){
         return "-"
+    }
+    if (isSharedImportPaused_(group)){
+        return "Paused — hit Retry"
     }
     if (status.startsWith("Shared (")){
         return status
@@ -400,6 +407,9 @@ let isSharedGroupPending_ = function(group){
     if (status.startsWith("Error")){
         return false
     }
+    if (isSharedImportPaused_(group)){
+        return false
+    }
     if (status.startsWith("Waiting for owner sync")){
         return false
     }
@@ -459,6 +469,9 @@ let isSharedGroupPending_ = function(group){
 
 let sharedGroupServerPushLikelyActive_ = function(group){
     if (!group){
+        return false
+    }
+    if (isSharedImportPaused_(group)){
         return false
     }
     let status = String(group.status || "")
@@ -1108,6 +1121,7 @@ let clearOwnerShareNotices = function(options){
             }
         },
         formatSharedStatusLabel,
+        isSharedImportPaused_,
         getSharedImportedCount,
         getSharedImportProgress: function(group){
             void this.sharedImportProgressTick
@@ -1142,6 +1156,9 @@ let clearOwnerShareNotices = function(options){
             }
             let status = String(group.status || "")
             if (isSharedRecipientPrepStatus(status)){
+                return false
+            }
+            if (isSharedImportPaused_(group)){
                 return false
             }
             if (status.startsWith("Shared")){
@@ -1259,6 +1276,15 @@ let clearOwnerShareNotices = function(options){
                 }
                 this.$set(this.sharedGroups, targetIndex, merged)
                 this.updateSharedImportProgressUi(merged)
+                if (
+                    isSharedImportPaused_(merged)
+                    && !isSharedImportPaused_(prev)
+                ){
+                    notifyUser(
+                        "Import stalled on " + (merged.name || "this group") + ". Hit Retry to continue.",
+                        "amber darken-2"
+                    )
+                }
                 let syncKey = this.getSharedGroupSyncKey(merged)
                 if (syncKey && !isSharedGroupPending_(merged)){
                     this.$set(this.syncingGroups, syncKey, false)

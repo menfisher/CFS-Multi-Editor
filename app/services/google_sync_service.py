@@ -2285,13 +2285,52 @@ def _signin_sync_blocks_editing(state: dict) -> bool:
     return not _is_mobile_data_root()
 
 
-def _may_drop_same_name_drive_leftovers() -> bool:
-    """Never drop a Drive card that is the same person under another ID.
+# One ID policy for phone and computer (1.263–1.269 stacked opposite rules):
+# Drive owns contact numbers. Google owns the live people/ card.
+# Every editor adopts Drive's ID for the same person before save
+# (google id, else name + phone/email). Incremental export never deletes
+# Drive people this copy has not seen. Same-name leftover Drive IDs drop
+# only after this copy already uses Drive's newest ID for that person.
 
-    Drive owns the shared contact numbers. A copy that still holds an old ID must
-    adopt Drive's ID, not delete Drive's file.
+
+def _unique_local_contact_id_by_name(conn) -> dict[tuple[str, str], int]:
+    grouped: dict[tuple[str, str], list[int]] = {}
+    for row in conn.execute("SELECT id, given_name, family_name FROM contacts"):
+        contact_id = int(row["id"] or 0)
+        key = _contact_name_identity_key(row["given_name"], row["family_name"])
+        if contact_id <= 0 or key == ("", ""):
+            continue
+        grouped.setdefault(key, []).append(contact_id)
+    return {key: ids[0] for key, ids in grouped.items() if len(ids) == 1}
+
+
+def _stale_same_name_drive_extra_ids(
+    local_id_by_name: dict[tuple[str, str], int],
+    drive_items,
+) -> set[int]:
+    """Drive IDs to drop once this copy already holds Drive's newest ID for that person.
+
+    Same-name leftovers stay until local has adopted max(Drive IDs for that name).
+    A phone still on an old ID therefore cannot delete the desktop's newer card.
     """
-    return False
+    drive_ids_by_name: dict[tuple[str, str], set[int]] = {}
+    for item in drive_items or []:
+        if not isinstance(item, dict):
+            continue
+        contact_id = int(item.get("id") or 0)
+        key = _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
+        if contact_id <= 0 or key == ("", ""):
+            continue
+        drive_ids_by_name.setdefault(key, set()).add(contact_id)
+    stale: set[int] = set()
+    for name, local_id in (local_id_by_name or {}).items():
+        drive_ids = drive_ids_by_name.get(name) or set()
+        if len(drive_ids) < 2:
+            continue
+        canonical = max(drive_ids)
+        if int(local_id) == canonical:
+            stale.update(drive_ids - {canonical})
+    return stale
 
 
 def _keep_drive_ids_not_in_local_for_incremental_export() -> bool:
@@ -5190,13 +5229,12 @@ def _replace_shared_contacts_manifest_from_local(
     existing_manifest: dict | None = None,
     refreshed_contact_ids: list[int] | None = None,
     keep_drive_ids_not_in_local: bool = False,
-    drop_same_name_leftovers: bool = True,
 ) -> dict:
     """Write local CFS contacts into the Drive list.
 
     Full Editor export drops leftover Drive IDs so deletes propagate. Incremental
-    exports keep Drive IDs this copy does not have, except stale rows for people
-    already in CFS under a different ID.
+    exports keep Drive IDs this copy does not have. Same-name leftover IDs drop
+    only after this copy already uses Drive's newest ID for that person.
     """
     payload = _shared_contacts_manifest_payload(conn)
     existing_by_id = {
@@ -5235,17 +5273,14 @@ def _replace_shared_contacts_manifest_from_local(
         replaced_contacts.append(merged)
     if keep_drive_ids_not_in_local:
         local_ids = {int(item.get("id") or 0) for item in replaced_contacts if int(item.get("id") or 0) > 0}
-        local_names = {
-            _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
-            for item in replaced_contacts
-        }
-        local_names.discard(("", ""))
+        local_id_by_name = _unique_local_contact_id_by_name(conn)
+        stale_extra_ids = _stale_same_name_drive_extra_ids(
+            local_id_by_name, list(existing_by_id.values())
+        )
         for contact_id, old in existing_by_id.items():
             if contact_id <= 0 or contact_id in local_ids:
                 continue
-            extra_name = _contact_name_identity_key(old.get("given_name"), old.get("family_name"))
-            if drop_same_name_leftovers and extra_name in local_names:
-                # Same person already in CFS under a newer ID. Do not keep the stale Drive row.
+            if contact_id in stale_extra_ids:
                 continue
             replaced_contacts.append(old)
         replaced_contacts.sort(key=lambda item: int(item.get("id") or 0))
@@ -5259,7 +5294,6 @@ def _patch_uploaded_contacts_into_existing_manifest(
     uploaded_contact_ids: list[int],
     *,
     drop_drive_ids_not_in_local: bool = False,
-    drop_same_name_leftovers: bool = True,
 ) -> dict:
     """Update only uploaded Drive list entries. Do not rebuild the whole book from local CFS."""
     payload = dict(existing_manifest) if isinstance(existing_manifest, dict) else {}
@@ -5286,11 +5320,8 @@ def _patch_uploaded_contacts_into_existing_manifest(
             )
     local_rows = conn.execute("SELECT id, given_name, family_name FROM contacts").fetchall()
     local_ids = {int(row["id"]) for row in local_rows if int(row["id"] or 0) > 0}
-    local_names = {
-        _contact_name_identity_key(row["given_name"], row["family_name"])
-        for row in local_rows
-    }
-    local_names.discard(("", ""))
+    local_id_by_name = _unique_local_contact_id_by_name(conn)
+    stale_extra_ids = _stale_same_name_drive_extra_ids(local_id_by_name, list(by_id.values()))
     if drop_drive_ids_not_in_local:
         by_id = {contact_id: item for contact_id, item in by_id.items() if contact_id in local_ids}
     else:
@@ -5299,8 +5330,7 @@ def _patch_uploaded_contacts_into_existing_manifest(
             if contact_id in local_ids:
                 kept[contact_id] = item
                 continue
-            extra_name = _contact_name_identity_key(item.get("given_name"), item.get("family_name"))
-            if drop_same_name_leftovers and extra_name in local_names:
+            if contact_id in stale_extra_ids:
                 continue
             kept[contact_id] = item
         by_id = kept
@@ -5316,7 +5346,6 @@ def _patch_shared_contacts_manifest(existing_manifest: dict, conn, contact_ids: 
         existing_manifest=existing_manifest,
         refreshed_contact_ids=contact_ids,
         keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
-        drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
     )
 
 
@@ -5389,7 +5418,6 @@ def _build_patched_contacts_manifest_for_drive_export(
         existing_manifest=manifest_source,
         refreshed_contact_ids=patch_ids,
         keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
-        drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
     )
 
 
@@ -7124,7 +7152,7 @@ def contact_id_space_mismatch_is_large(renumbered_count: int) -> bool:
 
 
 def _should_adopt_drive_contact_ids() -> bool:
-    """Every copy follows Drive's contact IDs so Editors open the same book."""
+    """Phone and computer both follow Drive's contact IDs."""
     return True
 
 
@@ -7191,9 +7219,11 @@ def adopt_drive_contact_ids(
     follows those IDs on sign-in. allow_large remumbers a whole book onto Drive
     when this computer never shared Drive's ID space.
 
-    A pair is matched on the Google contact id carried in the Drive list (or, for older
-    list entries without it, one-to-one on the name and then verified against the Drive
-    record's Google contact id). Returns {old local id: new id}.
+    A pair is matched on the Google contact id carried in the Drive list. When those
+    ids have split (CFS holds a dead people/ id, Drive still has the live card), the
+    same person is matched one-to-one on the name and confirmed by a shared phone or
+    email. Multiple Drive rows for one person take Drive's newest ID. Returns
+    {old local id: new id}.
     """
     entries = _shared_contact_manifest_entries(manifest)
     if not entries:
@@ -7218,7 +7248,16 @@ def adopt_drive_contact_ids(
             key = _contact_name_identity_key(row["given_name"], row["family_name"])
             if key != ("", ""):
                 local_by_name.setdefault(key, []).append(dict(row))
+        for rows in local_by_name.values():
+            for row in rows:
+                try:
+                    phones, emails = _load_contact_identity_values(conn, int(row["id"]))
+                except sqlite3.OperationalError:
+                    phones, emails = set(), set()
+                row["_phones"] = phones
+                row["_emails"] = emails
     pairs: list[tuple[dict, dict, bool]] = []  # (local, remote, google id already on the list)
+    name_groups: list[tuple[dict, list[dict]]] = []
     paired_local: set[int] = set()
     paired_remote: set[int] = set()
     # 1) Exact match on the Google contact id carried in the Drive list.
@@ -7242,40 +7281,93 @@ def adopt_drive_contact_ids(
             pairs.append((local_items[0], remote_items[0], True))
             paired_local.add(int(local_items[0]["id"]))
             paired_remote.add(int(remote_items[0]["id"]))
-    # 2) Older list entries without a Google id: same name, one-to-one, verified on the record.
+    # 2) Same name, possibly split Google ids: verify on the Drive record.
     for key, remote_items in remote_by_name.items():
         local_items = local_by_name.get(key) or []
-        if len(remote_items) != 1 or len(local_items) != 1:
+        if len(local_items) != 1:
             continue
-        if int(remote_items[0]["id"]) in paired_remote or int(local_items[0]["id"]) in paired_local:
+        if int(local_items[0]["id"]) in paired_local:
             continue
-        if int(remote_items[0]["id"]) == int(local_items[0]["id"]):
+        unmatched = [
+            item
+            for item in remote_items
+            if int(item["id"]) not in paired_remote and int(item["id"]) != int(local_items[0]["id"])
+        ]
+        if not unmatched:
             continue
-        pairs.append((local_items[0], remote_items[0], False))
-    if not pairs:
+        name_groups.append((local_items[0], unmatched))
+    if not pairs and not name_groups:
         return {}
-    if not allow_large and len(pairs) > _MAX_DRIVE_ID_ADOPTIONS_PER_PASS:
+    candidate_count = len(pairs) + len(name_groups)
+    if not allow_large and candidate_count > _MAX_DRIVE_ID_ADOPTIONS_PER_PASS:
         _LOGGER.warning(
             "Not renumbering %d contacts to Drive IDs: that many differences looks like a "
             "different ID space, not a few restored cards.",
-            len(pairs),
+            candidate_count,
         )
         return {}
     planned: dict[int, int] = {}
+    live_google_by_new_id: dict[int, str] = {}
     file_cache: dict[str, dict] = {}
-    for local_row, remote_item, matched_on_list in pairs:
+
+    def _remote_matches_local(
+        local_row: dict,
+        remote_item: dict,
+        *,
+        matched_on_list: bool,
+        require_identity: bool = False,
+    ) -> tuple[bool, str]:
         local_google_id = _clean(local_row.get("google_contact_id"))
-        if not local_google_id:
-            continue
+        remote_google_id = _clean(remote_item.get("google_contact_id"))
+        if matched_on_list and not require_identity:
+            return True, remote_google_id or local_google_id
+        remote_row = _load_shared_contact_row_from_drive(
+            access_token, storage, remote_item, file_cache=file_cache
+        )
+        remote_google_id = _clean(remote_row.get("google_contact_id")) or remote_google_id
+        local_phones = local_row.get("_phones") or set()
+        local_emails = local_row.get("_emails") or set()
+        remote_phones = _phone_identity_keys(remote_row.get("phones"))
+        remote_emails = _email_identity_keys(remote_row.get("emails"))
+        identity_hit = _identity_keys_overlap(local_phones, local_emails, remote_phones, remote_emails)
+        if require_identity:
+            return (identity_hit, remote_google_id if identity_hit else "")
+        if local_google_id and remote_google_id == local_google_id:
+            return True, remote_google_id
+        if identity_hit:
+            return True, remote_google_id
+        return False, ""
+
+    for local_row, remote_item, matched_on_list in pairs:
         if int(local_row["id"]) == int(remote_item["id"]):
             continue
-        if not matched_on_list:
-            remote_row = _load_shared_contact_row_from_drive(
-                access_token, storage, remote_item, file_cache=file_cache
+        matched, live_google_id = _remote_matches_local(
+            local_row, remote_item, matched_on_list=matched_on_list
+        )
+        if not matched:
+            continue
+        new_id = int(remote_item["id"])
+        planned[int(local_row["id"])] = new_id
+        if live_google_id and live_google_id != _clean(local_row.get("google_contact_id")):
+            live_google_by_new_id[new_id] = live_google_id
+    for local_row, remote_items in name_groups:
+        verified: list[tuple[dict, str]] = []
+        require_identity = len(remote_items) > 1
+        for remote_item in remote_items:
+            matched, live_google_id = _remote_matches_local(
+                local_row, remote_item, matched_on_list=False, require_identity=require_identity
             )
-            if _clean(remote_row.get("google_contact_id")) != local_google_id:
-                continue
-        planned[int(local_row["id"])] = int(remote_item["id"])
+            if matched:
+                verified.append((remote_item, live_google_id))
+        if not verified:
+            continue
+        remote_item, live_google_id = max(verified, key=lambda item: int(item[0]["id"]))
+        new_id = int(remote_item["id"])
+        if new_id == int(local_row["id"]):
+            continue
+        planned[int(local_row["id"])] = new_id
+        if live_google_id and live_google_id != _clean(local_row.get("google_contact_id")):
+            live_google_by_new_id[new_id] = live_google_id
     mapping: dict[int, int] = {}
     with get_connection() as conn:
         if allow_large:
@@ -7285,6 +7377,13 @@ def adopt_drive_contact_ids(
                 if _renumber_local_contact(conn, old_id, new_id):
                     mapping[old_id] = new_id
         if mapping:
+            for _old_id, new_id in mapping.items():
+                live_google_id = live_google_by_new_id.get(int(new_id))
+                if live_google_id:
+                    conn.execute(
+                        "UPDATE contacts SET google_contact_id = ?, etag = '' WHERE id = ?",
+                        (live_google_id, int(new_id)),
+                    )
             conn.commit()
     if mapping:
         _LOGGER.info(
@@ -7348,7 +7447,7 @@ def _adopt_drive_contact_ids_if_follower(access_token: str, storage: dict, manif
         mapping = adopt_drive_contact_ids(access_token, storage, manifest, allow_large=True)
         _clear_drive_export_flags_after_id_adoption(mapping)
         return mapping
-    except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error) as exc:
+    except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError) as exc:
         _LOGGER.warning("Could not match local contact IDs to Drive: %s", exc)
         return {}
 
@@ -7818,9 +7917,12 @@ def _load_shared_contact_row_from_drive(
     filename = _clean(manifest_item.get("file_name")) or _contact_record_drive_filename(int(manifest_item["id"]))
     if file_cache is not None and filename in file_cache:
         return file_cache[filename]
+    parent_id = _clean((storage or {}).get("contact_records_folder_id"))
+    if not parent_id:
+        return {}
     file_item = _drive_find_child(
         token,
-        parent_id=storage["contact_records_folder_id"],
+        parent_id=parent_id,
         name=filename,
         mime_type="application/json",
     )
@@ -7829,6 +7931,11 @@ def _load_shared_contact_row_from_drive(
     remote_payload = _drive_load_json_file_content(token, _clean(file_item.get("id")))
     contact_row = remote_payload.get("contact") if isinstance(remote_payload, dict) and isinstance(remote_payload.get("contact"), dict) else remote_payload
     normalized = dict(contact_row) if isinstance(contact_row, dict) else {}
+    if isinstance(remote_payload, dict):
+        if remote_payload.get("phones") is not None and "phones" not in normalized:
+            normalized["phones"] = remote_payload.get("phones")
+        if remote_payload.get("emails") is not None and "emails" not in normalized:
+            normalized["emails"] = remote_payload.get("emails")
     if file_cache is not None:
         file_cache[filename] = normalized
     return normalized
@@ -9142,7 +9249,6 @@ def export_pending_edits_contact_assets_to_google_drive(*, access_token: str | N
                 existing_manifest=existing_manifest,
                 refreshed_contact_ids=uploaded_contact_ids,
                 keep_drive_ids_not_in_local=_keep_drive_ids_not_in_local_for_incremental_export(),
-                drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
             )
             _drive_update_json_file_content(token, storage["contacts_current_file_id"], manifest_payload)
             referenced_files = {
@@ -9273,7 +9379,6 @@ def export_mobile_pending_shared_contacts_to_google_drive(
                 existing_manifest,
                 uploaded_contact_ids,
                 drop_drive_ids_not_in_local=not keep_unseen_drive_ids,
-                drop_same_name_leftovers=_may_drop_same_name_drive_leftovers(),
             )
             _drive_update_json_file_content(token, resolved_storage["contacts_current_file_id"], manifest_payload)
             if not keep_unseen_drive_ids:
@@ -9673,8 +9778,14 @@ def _run_signin_sync_job(*, skip_settings: bool = False, storage: dict | None = 
         mobile = _is_mobile_data_root()
         if mobile:
             # Mobile pulls the contact list from Google People; avoid a second
-            # Drive contacts import competing with that download.
+            # Drive contacts import competing with that download. Still adopt
+            # Drive's contact numbers before the Editor saves, or phone edits
+            # publish a second ID space (Bible/Scarborough/Van Houten leftovers).
             _LOGGER.info("Sign-in sync skipping Drive contacts import on mobile")
+            try:
+                _match_local_contact_ids_to_drive()
+            except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error) as exc:
+                _LOGGER.warning("Mobile sign-in could not match Drive contact IDs: %s", exc)
         else:
             with get_connection() as conn:
                 _set_signin_sync_state(conn, in_progress=True, phase="contacts", error="")
@@ -10096,6 +10207,7 @@ def acquire_editor_lock(
         "editor_name": normalized_name,
         "account_email": account_email,
         "session_id": session_id,
+        "client": "mobile" if _is_mobile_data_root() else "computer",
         "locked_at": _iso_now(),
         "heartbeat_at": _iso_now(),
         "timeout_minutes": timeout_minutes,
@@ -12425,6 +12537,58 @@ def _sync_google_contact_photo_if_needed(
         pass
 
 
+def _rebind_stale_google_contact_id(conn, access_token: str, contact: dict) -> tuple[str, dict]:
+    """When CFS's people/ id 404s, bind the live Google card for the same person.
+
+    Creating a new Google person here is what split Bible, Keith and Scarborough, Matt
+    across CFS, Drive, Google, and Share. Prefer the existing card.
+    """
+    given = contact.get("given_name")
+    family = contact.get("family_name")
+    name_key = _contact_name_identity_key(given, family)
+    if name_key == ("", ""):
+        return "", {}
+    local_phones, local_emails = _load_contact_identity_values(conn, int(contact.get("id") or 0))
+    if not local_phones and not local_emails:
+        return "", {}
+    query = " ".join(part for part in (_clean(given), _clean(family)) if part)
+    try:
+        payload = _api_get_json(
+            (
+                f"{GOOGLE_PEOPLE_BASE_URL}/people:searchContacts?"
+                f"{urlencode({'query': query, 'readMask': 'names,phoneNumbers,emailAddresses,metadata', 'pageSize': 10})}"
+            ),
+            access_token,
+        )
+    except (HTTPError, URLError, OSError, RuntimeError):
+        return "", {}
+    matches: list[dict] = []
+    for result in payload.get("results") or []:
+        person = result.get("person") if isinstance(result, dict) else None
+        if not isinstance(person, dict):
+            continue
+        names = person.get("names") or []
+        person_key = _contact_name_identity_key(
+            _primary_text(names, "givenName"),
+            _primary_text(names, "familyName"),
+        )
+        if person_key != name_key:
+            continue
+        remote_phones = _phone_identity_keys(person.get("phoneNumbers"))
+        remote_emails = _email_identity_keys(person.get("emailAddresses"))
+        if _identity_keys_overlap(local_phones, local_emails, remote_phones, remote_emails):
+            matches.append(person)
+    if len(matches) != 1:
+        return "", {}
+    resource = _clean(matches[0].get("resourceName"))
+    if not resource:
+        return "", {}
+    try:
+        return resource, _fetch_google_person(access_token, resource)
+    except HTTPError:
+        return "", {}
+
+
 def _process_upsert_queue_entry(
     conn,
     access_token: str,
@@ -12474,8 +12638,11 @@ def _process_upsert_queue_entry(
             current_person = _fetch_google_person(access_token, google_contact_id)
         except HTTPError as exc:
             if exc.code == 404:
-                google_contact_id = ""
-                current_person = {}
+                rebound_id, rebound_person = _rebind_stale_google_contact_id(
+                    conn, access_token, contact
+                )
+                google_contact_id = rebound_id
+                current_person = rebound_person
             else:
                 raise
     else:

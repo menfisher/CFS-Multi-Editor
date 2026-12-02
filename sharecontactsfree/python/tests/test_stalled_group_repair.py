@@ -6,7 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from app import db
 from app.services import push_worker, roster_group_check as rgc
@@ -115,6 +115,103 @@ class ParkedGroupTests(_Base):
         )
         for _ in range(push_worker.MAX_NO_PROGRESS_RUNS + 3):
             self.assertEqual(push_worker._prepare_group_for_retry(RECIPIENT, OWNER, RESOURCE), "")
+
+    def test_in_progress_park_stops_scheduler_from_requeueing(self) -> None:
+        group = _group(
+            status="Photos (3/20)",
+            importPhase="photos",
+            importParkedAt=time.time(),
+            importParkedActual=9,
+        )
+        self.assertFalse(push_worker._group_needs_import_job(group, RECIPIENT))
+        self._save(group)
+        push_worker._resume_orphaned_imports()
+        self.assertFalse(db.has_active_push_job(OWNER, RESOURCE, RECIPIENT))
+
+    def test_in_progress_work_without_progress_parks_the_group(self) -> None:
+        self._save(
+            _group(status="Photos (3/20)", importPhase="photos", photoDoneCount=3)
+        )
+        self.assertEqual(
+            push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 200),
+            "progress",
+        )
+        self.assertEqual(
+            push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 200),
+            "",
+        )
+        self.assertEqual(
+            push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 400),
+            "parked",
+        )
+        saved = self._load()
+        self.assertFalse(push_worker._group_needs_import_job(saved, RECIPIENT))
+        self.assertGreater(float(saved.get("importParkedAt") or 0), 0)
+        self.assertTrue(str(saved.get("status") or "").startswith("Paused"))
+        self.assertIn("Retry", str(saved.get("status") or ""))
+
+    def test_in_progress_work_resets_when_the_counter_moves(self) -> None:
+        self._save(
+            _group(status="Photos (3/20)", importPhase="photos", photoDoneCount=3)
+        )
+        push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 200)
+        push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 200)
+        data = db.get_app_data(RECIPIENT) or {}
+        data["sharedGroups"][0]["photoDoneCount"] = 8
+        db.save_app_data(RECIPIENT, data)
+        self.assertEqual(
+            push_worker._note_import_work(RECIPIENT, OWNER, RESOURCE, 200),
+            "progress",
+        )
+        self.assertEqual(self._load().get("noProgressWorkSeconds") or 0, 0)
+        self.assertTrue(push_worker._group_needs_import_job(self._load(), RECIPIENT))
+
+    def test_watchdog_max_strikes_parks_the_group(self) -> None:
+        self._save(_group(status="Photos (3/20)", importPhase="photos", photoDoneCount=3))
+        job_id = db.enqueue_push_job(
+            owner=OWNER,
+            resource_name=RESOURCE,
+            recipient_email=RECIPIENT,
+            job_type="full_group",
+            payload={},
+        )
+        db.update_push_job(job_id, touch=True)
+        push_worker._watchdog_strikes[job_id] = push_worker.MAX_WATCHDOG_STRIKES - 1
+        thread = Mock()
+        thread.is_alive.return_value = True
+        with patch.object(push_worker, "_job_is_stalled", return_value=True):
+            result = push_worker._abandon_watchdog_job(job_id, thread, work_seconds=1)
+        push_worker._watchdog_strikes.pop(job_id, None)
+        push_worker._abandoned_jobs.pop(job_id, None)
+        self.assertEqual(result["reason"], "watchdog_timeout")
+        self.assertEqual(db.get_push_job(job_id)["status"], "error")
+        saved = self._load()
+        self.assertFalse(push_worker._group_needs_import_job(saved, RECIPIENT))
+        self.assertTrue(str(saved.get("status") or "").startswith("Paused"))
+
+    def test_retry_clears_an_in_progress_park(self) -> None:
+        from app.services import app_data as app_data_svc
+
+        self._save(
+            _group(
+                status="Photos (3/20)",
+                importPhase="photos",
+                importParkedAt=time.time(),
+                importParkedActual=9,
+            )
+        )
+        with patch.object(app_data_svc, "recipient_credentials", return_value=object()), patch(
+            "app.services.recipient_import.apply_missing_photo_backfill",
+            return_value=False,
+        ), patch(
+            "app.services.recipient_import.get_recipient_shared_groups",
+            return_value={"sharedGroups": []},
+        ), patch(
+            "app.services.push_worker.enqueue_full_group_push", return_value=1
+        ):
+            app_data_svc.retry_share_push(RECIPIENT, OWNER, RESOURCE)
+        saved = self._load()
+        self.assertNotIn("importParkedAt", saved)
 
     def test_parked_job_closes_instead_of_requeueing(self) -> None:
         self._save(_group(importParkedAt=time.time(), importParkedActual=9))

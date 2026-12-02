@@ -1613,7 +1613,12 @@ def sync_contact_changes_rpc(
 
 
 def roster_status_rpc(owner_email: str) -> dict[str, Any]:
-    """Compare Share mappings to connected recipients. Read-only; no Retry/Sync."""
+    """Compare Share mappings to recipients still on the owner's share list.
+
+    Read-only; no Retry/Sync. A recipient who was dropped (for example
+    menfisher after cvaughn6374 was added) may still have leftover mapped
+    cards. Those leftovers must not appear as "missing contacts".
+    """
     owner = db.normalize_email(owner_email)
     app_data = db.get_app_data(owner) or {}
     invited: set[str] = set()
@@ -1627,7 +1632,7 @@ def roster_status_rpc(owner_email: str) -> dict[str, Any]:
     connected = set(db.list_recipient_emails())
     mapped = db.list_mapped_owner_person_ids_by_recipient(owner)
     recipients: list[dict[str, Any]] = []
-    emails = sorted((invited & connected) | set(mapped))
+    emails = sorted(invited & connected)
     for email in emails:
         ids = list(mapped.get(email) or [])
         recipients.append(
@@ -1779,6 +1784,7 @@ def retry_share_push(
         _contacts_mapping_is_complete,
         _has_open_import_queues,
         _latest_recipient_push_job,
+        clear_import_park_fields,
         enqueue_full_group_push,
         reconcile_stale_share_rows,
     )
@@ -1801,6 +1807,7 @@ def retry_share_push(
             and group.get("resourceName") == resource_name
         ):
             target_found = True
+            clear_import_park_fields(group)
             status = str(group.get("status") or "")
             import_phase = str(group.get("importPhase") or "")
             from .recipient_import import apply_missing_photo_backfill

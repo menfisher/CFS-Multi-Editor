@@ -99,6 +99,39 @@ class DriveIdAdoptionTests(unittest.TestCase):
             mapping = gss.adopt_drive_contact_ids("t", {}, manifest)
         self.assertEqual(mapping, {11606: 14139})
 
+    def test_split_google_ids_adopt_when_phones_match(self) -> None:
+        manifest = _manifest(_entry(14139, "Bible", "Keith", "people/c-live"), _entry(1, "Smith", "Jane"))
+        with patch.object(
+            gss,
+            "_load_shared_contact_row_from_drive",
+            return_value={
+                "google_contact_id": "people/c-live",
+                "phones": [{"phone_value": "555-0001"}],
+            },
+        ):
+            mapping = gss.adopt_drive_contact_ids("t", {}, manifest)
+        self.assertEqual(mapping, {11606: 14139})
+        with get_connection() as conn:
+            row = conn.execute("SELECT google_contact_id FROM contacts WHERE id = 14139").fetchone()
+        self.assertEqual(row["google_contact_id"], "people/c-live")
+
+    def test_multiple_drive_ids_pick_newest_when_phones_match(self) -> None:
+        manifest = _manifest(
+            _entry(14139, "Bible", "Keith", "people/c-old"),
+            _entry(20000, "Bible", "Keith", "people/c-live"),
+            _entry(1, "Smith", "Jane", "people/c1"),
+        )
+        with patch.object(
+            gss,
+            "_load_shared_contact_row_from_drive",
+            return_value={
+                "google_contact_id": "people/c-live",
+                "phones": [{"phone_value": "555-0001"}],
+            },
+        ):
+            mapping = gss.adopt_drive_contact_ids("t", {}, manifest)
+        self.assertEqual(mapping, {11606: 20000})
+
     def test_name_match_is_refused_when_record_belongs_to_a_different_google_contact(self) -> None:
         manifest = _manifest(_entry(14139, "Bible", "Keith"), _entry(1, "Smith", "Jane"))
         with patch.object(
