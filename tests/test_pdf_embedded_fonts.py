@@ -58,6 +58,30 @@ class PdfEmbeddedFontTests(unittest.TestCase):
             self.assertTrue(document.permissions & fitz.PDF_PERM_ASSEMBLE)
             self.assertEqual(document.metadata.get("creator"), "ContactsFreeShare")
             self.assertEqual(document.metadata.get("producer"), "ContactsFreeShare")
+            self.assertTrue(str(document.metadata.get("creationDate") or "").startswith("D:"))
+            self.assertNotIn("Info", document.xref_get_keys(document.pdf_catalog()))
+        finally:
+            document.close()
+
+    def test_pdf_catalog_has_no_info_dictionary(self) -> None:
+        writer = _PdfWriter(200, 200, font_family="Arial", title="Acrobat Catalog Test")
+        page = writer.add_page()
+        page.lines.append(_PdfLine("Acrobat Catalog Test", x=20, y=100, size=12))
+        pdf = writer.bytes()
+        self.assertTrue(pdf.startswith(b"%PDF-"))
+        self.assertIn(b"%%EOF", pdf[-16:])
+        self.assertNotIn(b"/Type/Catalog/Pages 2 0 R/Info", pdf[:200])
+        document = fitz.open(stream=pdf, filetype="pdf")
+        try:
+            catalog = document.xref_object(document.pdf_catalog())
+            self.assertNotIn("/Info", catalog)
+            self.assertIn("/Info", document.pdf_trailer())
+            self.assertEqual(document.metadata.get("creator"), "ContactsFreeShare")
+            self.assertEqual(document.metadata.get("producer"), "ContactsFreeShare")
+            self.assertEqual(document.metadata.get("title"), "Acrobat Catalog Test")
+            self.assertTrue(str(document.metadata.get("creationDate") or "").startswith("D:"))
+            self.assertTrue(str(document.metadata.get("modDate") or "").startswith("D:"))
+            self.assertIn("Acrobat Catalog Test", document[0].get_text())
         finally:
             document.close()
 

@@ -764,8 +764,8 @@ class _PdfWriter:
             _fitz_mark_pdf_editable(document, self.title)
             return document.tobytes(
                 deflate=True,
-                garbage=3,
-                clean=False,
+                garbage=4,
+                clean=True,
                 encryption=fitz.PDF_ENCRYPT_NONE,
             )
         finally:
@@ -1037,15 +1037,40 @@ def _fitz_add_winansi_tounicode(document) -> None:
             continue
 
 
+def _pdf_info_date(now: datetime | None = None) -> str:
+    stamp = now or datetime.now().astimezone()
+    offset = stamp.strftime("%z") or "+0000"
+    return stamp.strftime("D:%Y%m%d%H%M%S") + f"{offset[:3]}'{offset[3:]}'"
+
+
+def _fitz_strip_catalog_info(document) -> None:
+    """Keep /Info on the trailer only. MuPDF also writes it on the Catalog, which is not a valid Catalog key."""
+    catalog = document.pdf_catalog()
+    try:
+        keys = document.xref_get_keys(catalog)
+    except Exception:
+        return
+    if "Info" not in keys:
+        return
+    pages = document.xref_get_key(catalog, "Pages")
+    if not pages or pages[0] != "xref":
+        return
+    document.update_object(catalog, f"<< /Type /Catalog /Pages {pages[1]} >>")
+
+
 def _fitz_mark_pdf_editable(document, title: str) -> None:
     """Label the file as a normal, unlocked PDF for full editors such as Acrobat."""
+    info_date = _pdf_info_date()
     document.set_metadata(
         {
             "title": str(title or "").strip() or "Address Book",
             "creator": "ContactsFreeShare",
             "producer": "ContactsFreeShare",
+            "creationDate": info_date,
+            "modDate": info_date,
         }
     )
+    _fitz_strip_catalog_info(document)
 
 
 PHONE_NUMBER_SLOT = "000-000-0000"
