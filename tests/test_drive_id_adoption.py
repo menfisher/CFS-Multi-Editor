@@ -11,7 +11,14 @@ from app.database import get_connection, initialize_database, set_request_db_pat
 from app.services import google_sync_service as gss
 
 
-def _entry(contact_id: int, family: str, given: str, google_id: str | None = None) -> dict:
+def _entry(
+    contact_id: int,
+    family: str,
+    given: str,
+    google_id: str | None = None,
+    *,
+    mtg_home_elder_flag: str | None = None,
+) -> dict:
     item = {
         "id": contact_id,
         "shared_drive_revision": 1,
@@ -22,6 +29,8 @@ def _entry(contact_id: int, family: str, given: str, google_id: str | None = Non
     }
     if google_id is not None:
         item["google_contact_id"] = google_id
+    if mtg_home_elder_flag is not None:
+        item["mtg_home_elder_flag"] = mtg_home_elder_flag
     return item
 
 
@@ -225,6 +234,7 @@ class DriveIdAdoptionTests(unittest.TestCase):
             payload = gss._shared_contacts_manifest_payload(conn)
         by_id = {item["id"]: item for item in payload["contacts"]}
         self.assertEqual(by_id[11606]["google_contact_id"], "people/c2")
+        self.assertIn("mtg_home_elder_flag", by_id[11606])
 
     def test_editor_asks_for_a_one_time_list_rewrite_only_when_entries_lack_the_field(self) -> None:
         with (
@@ -235,8 +245,12 @@ class DriveIdAdoptionTests(unittest.TestCase):
             gss._request_manifest_rewrite_for_identity_field(_manifest(_entry(1, "Smith", "Jane")))
             mark.assert_called_once()
             mark.reset_mock()
-            gss._request_manifest_rewrite_for_identity_field(_manifest(_entry(1, "Smith", "Jane", "")))
+            gss._request_manifest_rewrite_for_identity_field(
+                _manifest(_entry(1, "Smith", "Jane", "", mtg_home_elder_flag=""))
+            )
             mark.assert_not_called()
+            gss._request_manifest_rewrite_for_identity_field(_manifest(_entry(1, "Smith", "Jane", "")))
+            mark.assert_called_once()
         with (
             patch.object(gss, "_is_mobile_data_root", return_value=True),
             patch.object(gss, "mark_contacts_manifest_for_drive_export") as mark,

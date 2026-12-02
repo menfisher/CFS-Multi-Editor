@@ -3,6 +3,7 @@ import unittest
 
 from app.services.google_sync_service import (
     CFS_MTG_HOME_ELDER_FIELD,
+    _MOBILE_IMPORT_PERSON_FIELDS,
     _contact_person_payload,
     _google_person_import_fields,
     _insert_contact_from_google_person,
@@ -16,6 +17,9 @@ from app.services.google_sync_service import (
 
 
 class MtgHomeElderGoogleRoundtripTests(unittest.TestCase):
+    def test_mobile_people_import_reads_custom_print_codes(self) -> None:
+        self.assertIn("userDefined", _MOBILE_IMPORT_PERSON_FIELDS.split(","))
+
     def test_reads_value_not_the_label_that_starts_with_1(self) -> None:
         self.assertEqual(
             _mtg_home_elder_flag_from_user_defined(

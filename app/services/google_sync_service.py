@@ -187,6 +187,8 @@ _MOBILE_IMPORT_PERSON_FIELDS = ",".join(
         "addresses",
         "photos",
         "memberships",
+        "userDefined",
+        "birthdays",
     ]
 )
 
@@ -5176,7 +5178,13 @@ def _manifest_photo_columns(conn) -> str:
         return ""
     wanted = [
         column
-        for column in ("photo_sync_revision", "photo_drive_file_id", "google_contact_id")
+        for column in (
+            "photo_sync_revision",
+            "photo_drive_file_id",
+            "google_contact_id",
+            "mtg_home_elder_flag",
+            "mtg_home_elder_cleared_at",
+        )
         if column in names
     ]
     return "".join(f", {column}" for column in wanted)
@@ -5202,6 +5210,12 @@ def _manifest_contact_entry_from_row(row, *, conn=None, include_content_digest: 
     if "google_contact_id" in row_keys:
         # Stable identity: lets every copy match a person across different local IDs.
         entry["google_contact_id"] = _clean(row["google_contact_id"])
+    if "mtg_home_elder_flag" in row_keys:
+        # Print codes ride in the list so every copy can apply 1/2 without
+        # downloading each contact JSON when revisions already match.
+        entry["mtg_home_elder_flag"] = _clean(row["mtg_home_elder_flag"])
+    if "mtg_home_elder_cleared_at" in row_keys:
+        entry["mtg_home_elder_cleared_at"] = _clean(row["mtg_home_elder_cleared_at"])
     if include_content_digest and conn is not None:
         payload = _build_shared_contact_record_payload(conn, contact_id)
         if payload:
@@ -5912,10 +5926,18 @@ def _adopt_drive_photos_ahead(access_token: str, storage: dict, items: list[dict
     return adopted
 
 
-def _request_manifest_rewrite_for_identity_field(manifest: dict) -> None:
-    """One-time: ask the Editor to republish the Drive list so every entry carries google_contact_id."""
+def _manifest_missing_mtg_home_elder_field(manifest: dict) -> bool:
     entries = _shared_contact_manifest_entries(manifest)
-    if not entries or all("google_contact_id" in item for item in entries):
+    return bool(entries) and any("mtg_home_elder_flag" not in item for item in entries)
+
+
+def _request_manifest_rewrite_for_identity_field(manifest: dict) -> None:
+    """One-time: republish the Drive list when entries lack identity or print-code fields."""
+    entries = _shared_contact_manifest_entries(manifest)
+    if not entries:
+        return
+    needed_keys = ("google_contact_id", "mtg_home_elder_flag")
+    if all(all(key in item for key in needed_keys) for item in entries):
         return
     try:
         if _is_mobile_data_root() or not _this_copy_holds_editor_lock():
@@ -6484,7 +6506,9 @@ def _export_contacts_manifest_only_to_google_drive(
             conn.commit()
             _drive_delete_file_if_exists(access_token, _clean(file_item.get("id")))
 
-    if existing_referenced_files != referenced_files:
+    if existing_referenced_files != referenced_files or _manifest_missing_mtg_home_elder_field(
+        existing_manifest
+    ):
         _set_upload_progress(
             conn,
             in_progress=True,
@@ -7488,6 +7512,10 @@ def import_shared_contacts_from_google_drive(
         and remote_contacts_revision == local_contacts_revision
         and local_contact_count > 0
     ):
+        _overlay_mtg_home_elder_flags_from_drive_manifest(
+            access_token=token,
+            storage=resolved_storage,
+        )
         return True
     payload = _drive_load_json_file_content(token, resolved_storage["contacts_current_file_id"])
     if isinstance(payload, dict) and payload.get("tables"):
@@ -7524,6 +7552,11 @@ def import_shared_contacts_from_google_drive(
         return False
 
     _adopt_drive_contact_ids_if_follower(token, resolved_storage, payload)
+    _overlay_mtg_home_elder_flags_from_drive_manifest(
+        access_token=token,
+        storage=resolved_storage,
+        manifest=payload,
+    )
     with get_connection() as conn:
         local_rows = conn.execute(
             """
@@ -8058,6 +8091,129 @@ def _resolve_mtg_home_elder_from_drive(local_row: dict, remote_row: dict) -> tup
     return _clean(local_row.get("mtg_home_elder_flag")), _clean(local_row.get("mtg_home_elder_cleared_at"))
 
 
+def _contacts_have_mtg_home_elder_column(conn=None) -> bool:
+    try:
+        if conn is None:
+            with get_connection() as owned:
+                names = {str(row[1]) for row in owned.execute("PRAGMA table_info(contacts)")}
+        else:
+            names = {str(row[1]) for row in conn.execute("PRAGMA table_info(contacts)")}
+    except sqlite3.Error:
+        return False
+    return "mtg_home_elder_flag" in names
+
+
+def _adopt_mtg_home_elder_flags_from_manifest(conn, entries: list[dict]) -> int:
+    """Copy 1/2 print codes from the Drive list onto local contacts.
+
+    The contact JSON files already hold these codes, but copies that skip those
+    files (matching dataset revision, Google-only print import, mobile People
+    import) never see them unless they also ride on the list.
+    """
+    if not _contacts_have_mtg_home_elder_column(conn):
+        return 0
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(contacts)")}
+    has_cleared = "mtg_home_elder_cleared_at" in columns
+    has_google = "google_contact_id" in columns
+    select_columns = "id, family_name, given_name, mtg_home_elder_flag"
+    if has_cleared:
+        select_columns += ", mtg_home_elder_cleared_at"
+    if has_google:
+        select_columns += ", google_contact_id"
+    local_rows = [dict(row) for row in conn.execute(f"SELECT {select_columns} FROM contacts")]
+    by_id = {int(row["id"]): row for row in local_rows if int(row["id"] or 0) > 0}
+    by_google: dict[str, list[dict]] = {}
+    if has_google:
+        for row in local_rows:
+            google_id = _clean(row.get("google_contact_id"))
+            if google_id:
+                by_google.setdefault(google_id, []).append(row)
+    by_name: dict[tuple[str, str], list[dict]] = {}
+    for row in local_rows:
+        key = (_clean(row.get("family_name")).lower(), _clean(row.get("given_name")).lower())
+        if key != ("", ""):
+            by_name.setdefault(key, []).append(row)
+
+    updated = 0
+    for item in entries or []:
+        if not isinstance(item, dict) or "mtg_home_elder_flag" not in item:
+            continue
+        local_row = by_id.get(int(item.get("id") or 0))
+        if local_row is None:
+            google_id = _clean(item.get("google_contact_id"))
+            matches = by_google.get(google_id) if google_id else None
+            if matches and len(matches) == 1:
+                local_row = matches[0]
+            else:
+                key = (_clean(item.get("family_name")).lower(), _clean(item.get("given_name")).lower())
+                matches = by_name.get(key) or []
+                if len(matches) == 1:
+                    local_row = matches[0]
+        if local_row is None:
+            continue
+        flag, cleared = _resolve_mtg_home_elder_from_drive(local_row, item)
+        local_flag = _clean(local_row.get("mtg_home_elder_flag"))
+        local_cleared = _clean(local_row.get("mtg_home_elder_cleared_at")) if has_cleared else ""
+        if flag == local_flag and (not has_cleared or cleared == local_cleared):
+            continue
+        if has_cleared:
+            conn.execute(
+                """
+                UPDATE contacts
+                SET mtg_home_elder_flag = ?, mtg_home_elder_cleared_at = ?
+                WHERE id = ?
+                """,
+                (flag, cleared, int(local_row["id"])),
+            )
+            local_row["mtg_home_elder_cleared_at"] = cleared
+        else:
+            conn.execute(
+                "UPDATE contacts SET mtg_home_elder_flag = ? WHERE id = ?",
+                (flag, int(local_row["id"])),
+            )
+        local_row["mtg_home_elder_flag"] = flag
+        updated += 1
+    return updated
+
+
+def _overlay_mtg_home_elder_flags_from_drive_manifest(
+    *,
+    access_token: str | None = None,
+    storage: dict | None = None,
+    manifest: dict | None = None,
+) -> int:
+    """Apply meeting-home/elder codes from the Drive contact list onto this copy."""
+    if not _contacts_have_mtg_home_elder_column():
+        return 0
+    try:
+        payload = manifest
+        if payload is None:
+            token = access_token or _get_valid_access_token()[0]
+            resolved_storage = storage if isinstance(storage, dict) else None
+            file_id = _clean((resolved_storage or {}).get("contacts_current_file_id"))
+            if not file_id:
+                for cached in (
+                    *list(_CONTACT_ONLY_SHARED_DRIVE_STORAGE_CACHE.values()),
+                    *list(_SHARED_DRIVE_STORAGE_CACHE.values()),
+                ):
+                    file_id = _clean((cached or {}).get("contacts_current_file_id"))
+                    if file_id:
+                        break
+            if not file_id:
+                return 0
+            payload = _drive_load_json_file_content(token, file_id)
+        entries = _shared_contact_manifest_entries(payload if isinstance(payload, dict) else {})
+        if not entries:
+            return 0
+        with get_connection() as conn:
+            updated = _adopt_mtg_home_elder_flags_from_manifest(conn, entries)
+            conn.commit()
+        return updated
+    except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError) as exc:
+        _LOGGER.warning("Could not apply meeting-home/elder codes from Drive: %s", exc)
+        return 0
+
+
 def _apply_shared_contact_app_fields(
     local_row: dict,
     remote_row: dict,
@@ -8395,6 +8551,11 @@ def sync_mobile_contact_app_fields_from_google_drive(
     if not manifest_entries:
         return 0
     _adopt_drive_contact_ids_if_follower(token, resolved_storage, payload)
+    updated = _overlay_mtg_home_elder_flags_from_drive_manifest(
+        access_token=token,
+        storage=resolved_storage,
+        manifest=payload,
+    )
 
     with get_connection() as conn:
         local_rows = {
@@ -8422,7 +8583,6 @@ def sync_mobile_contact_app_fields_from_google_drive(
             ).fetchall()
         }
 
-    updated = 0
     file_cache: dict[str, dict] = {}
     for item in manifest_entries:
         key = (_clean(item.get("family_name")).lower(), _clean(item.get("given_name")).lower())
@@ -8496,9 +8656,20 @@ def sync_mobile_contact_app_fields_for_contact(
     )
     if not manifest_item:
         return False
+    applied_flag = False
+    if "mtg_home_elder_flag" in manifest_item:
+        with get_connection() as conn:
+            applied_flag = _adopt_mtg_home_elder_flags_from_manifest(conn, [manifest_item]) > 0
+            conn.commit()
+        if applied_flag:
+            local_row["mtg_home_elder_flag"] = _clean(manifest_item.get("mtg_home_elder_flag")) or _clean(
+                local_row.get("mtg_home_elder_flag")
+            )
+            if _clean(manifest_item.get("mtg_home_elder_cleared_at")):
+                local_row["mtg_home_elder_cleared_at"] = _clean(manifest_item.get("mtg_home_elder_cleared_at"))
     remote_revision = int(manifest_item.get("shared_drive_revision") or 0)
     if int(local_row.get("shared_drive_revision") or 0) > remote_revision:
-        return False
+        return applied_flag
     remote_row = _load_shared_contact_row_from_drive(
         token,
         resolved_storage,
@@ -8506,14 +8677,17 @@ def sync_mobile_contact_app_fields_for_contact(
         file_cache=file_cache,
     )
     if not remote_row:
-        return False
+        return applied_flag
     if not _shared_contact_app_fields_stale(local_row, remote_row, remote_revision):
-        return False
-    return _apply_shared_contact_app_fields(
-        local_row,
-        remote_row,
-        remote_revision,
-        access_token=token,
+        return applied_flag
+    return (
+        _apply_shared_contact_app_fields(
+            local_row,
+            remote_row,
+            remote_revision,
+            access_token=token,
+        )
+        or applied_flag
     )
 
 
@@ -13467,6 +13641,7 @@ def sync_google_contact_changes(
                         _sync_manifest_drive_export_flag(conn)
                         conn.commit()
 
+    _overlay_mtg_home_elder_flags_from_drive_manifest()
     return {
         "before_upload": before_upload,
         "created_count": created_count,
@@ -13878,6 +14053,7 @@ def import_google_contacts_chunk(
         )
         conn.commit()
     _LOGGER.warning("people import chunk saved imported=%s done=%s", total_imported, not next_page)
+    _overlay_mtg_home_elder_flags_from_drive_manifest()
 
     return {
         "page_imported": page_imported,
@@ -13926,6 +14102,7 @@ def import_google_contacts() -> int:
         )
         conn.commit()
 
+    _overlay_mtg_home_elder_flags_from_drive_manifest()
     return imported
 
 
