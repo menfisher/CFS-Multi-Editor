@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.270",
+      "version": "1.271",
+      "date_display": "12/2/2026",
+      "description": "Editors now keep Drive's contact IDs so the same person is not split under two numbers. Fix automatically waits for Share to finish, and people removed from the share list no longer show as missing cards."
+    },
+    {
       "date_display": "12/1/2026",
+      "version": "1.270",
       "description": "Fix automatically now continues if Google sign-in expires mid-job, and treats nickname variants as the same person instead of adding and removing them."
     },
     {
