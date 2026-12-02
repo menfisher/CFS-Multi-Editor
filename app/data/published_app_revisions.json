@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.271",
+      "version": "1.272",
       "date_display": "12/2/2026",
+      "description": "Meeting-home and elder print codes now stay on every editor copy. Google cards that lost the 1 get it back from Drive, and phones read those codes on import."
+    },
+    {
+      "date_display": "12/2/2026",
+      "version": "1.271",
       "description": "Editors now keep Drive's contact IDs so the same person is not split under two numbers. Fix automatically waits for Share to finish, and people removed from the share list no longer show as missing cards."
     },
     {
