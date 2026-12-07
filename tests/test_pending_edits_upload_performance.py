@@ -69,6 +69,31 @@ class PendingEditsUploadPerformanceTests(unittest.TestCase):
         self.assertEqual(patched["contacts"][0]["shared_drive_revision"], 3)
         self.assertEqual(patched["contacts"][1]["shared_drive_revision"], 1)
 
+    def test_replace_keeps_drive_revision_this_copy_has_not_imported(self) -> None:
+        existing = {
+            "format": "contactsfreeshare.shared_contacts.v2",
+            "contacts": [
+                {
+                    "id": 2,
+                    "shared_drive_revision": 4,
+                    "status": "synced",
+                    "family_name": "Doe",
+                    "given_name": "Jane",
+                    "file_name": "contact_2.json",
+                    "content_digest": "drive-digest",
+                },
+            ],
+        }
+        replaced = _replace_shared_contacts_manifest_from_local(
+            self.conn,
+            existing_manifest=existing,
+            refreshed_contact_ids=[],
+        )
+        by_id = {item["id"]: item for item in replaced["contacts"]}
+        self.assertEqual(by_id[1]["shared_drive_revision"], 3)
+        self.assertEqual(by_id[2]["shared_drive_revision"], 4)
+        self.assertEqual(by_id[2]["content_digest"], "drive-digest")
+
     def test_replace_drops_drive_ids_that_are_not_in_cfs(self) -> None:
         existing = {
             "format": "contactsfreeshare.shared_contacts.v2",

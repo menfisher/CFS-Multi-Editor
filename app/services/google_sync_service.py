@@ -5280,10 +5280,19 @@ def _replace_shared_contacts_manifest_from_local(
                 continue
         merged = dict(entry)
         old = existing_by_id.get(contact_id)
-        if old and _manifest_contact_row_matches(merged, old):
-            old_digest = _clean(old.get("content_digest"))
-            if old_digest:
-                merged["content_digest"] = old_digest
+        if old:
+            old_revision = int(old.get("shared_drive_revision") or 0)
+            local_revision = int(merged.get("shared_drive_revision") or 0)
+            if old_revision > local_revision:
+                # This copy has not imported that contact yet. Publishing the
+                # older local revision would hide the newer contact file, so
+                # desktop CFS would keep the pre-edit card.
+                replaced_contacts.append(dict(old))
+                continue
+            if _manifest_contact_row_matches(merged, old):
+                old_digest = _clean(old.get("content_digest"))
+                if old_digest:
+                    merged["content_digest"] = old_digest
         replaced_contacts.append(merged)
     if keep_drive_ids_not_in_local:
         local_ids = {int(item.get("id") or 0) for item in replaced_contacts if int(item.get("id") or 0) > 0}
@@ -6447,7 +6456,12 @@ def _export_contacts_manifest_only_to_google_drive(
     if str(existing_manifest.get("format") or "").strip() != "contactsfreeshare.shared_contacts.v2":
         return False
 
-    manifest_payload = _shared_contacts_manifest_payload(conn)
+    manifest_payload = _replace_shared_contacts_manifest_from_local(
+        conn,
+        existing_manifest=existing_manifest,
+        refreshed_contact_ids=[],
+        keep_drive_ids_not_in_local=False,
+    )
     existing_referenced_files = {
         _clean(item.get("file_name")) or _contact_record_drive_filename(int(item.get("id") or 0))
         for item in existing_manifest.get("contacts") or []
@@ -6668,6 +6682,7 @@ def export_shared_contacts_to_google_drive() -> bool:
                 LIMIT ?
                 """
 
+            bootstrapped_ids: list[int] = []
             while True:
                 state = dict(conn.execute("SELECT * FROM google_sync_state WHERE id = 1").fetchone() or {})
                 bootstrap_total = int(state.get("bootstrap_total_contacts") or total_contacts)
@@ -6685,6 +6700,7 @@ def export_shared_contacts_to_google_drive() -> bool:
                 current_contact_name = ""
                 for row in batch_rows:
                     contact_id = int(row["id"])
+                    bootstrapped_ids.append(contact_id)
                     payload = _build_shared_contact_record_payload(conn, contact_id)
                     if payload is not None:
                         current_contact_name = _format_queue_contact_name(payload.get("contact") or {}, {})
@@ -6746,7 +6762,12 @@ def export_shared_contacts_to_google_drive() -> bool:
 
             remaining_dirty_count = _count_drive_bootstrap_remaining(conn, manifest_is_v2=manifest_is_v2)
             if remaining_dirty_count <= 0:
-                manifest_payload = _shared_contacts_manifest_payload(conn)
+                manifest_payload = _replace_shared_contacts_manifest_from_local(
+                    conn,
+                    existing_manifest=existing_manifest,
+                    refreshed_contact_ids=bootstrapped_ids,
+                    keep_drive_ids_not_in_local=False,
+                )
                 _drive_update_json_file_content(access_token, storage["contacts_current_file_id"], manifest_payload)
 
                 referenced_files = {
@@ -9656,10 +9677,19 @@ def sync_mobile_editor_contact_changes() -> dict:
     person_ids = list(deferred_share_sync.get("person_ids") or [])
     account_email = str(deferred_share_sync.get("account_email") or "").strip()
     if person_ids and account_email:
-        # Share can take 10–30s (sometimes much longer). Don't hold the phone Sync on it.
-        _schedule_share_app_contact_sync(account_email, person_ids)
+        # Cloud Run drops daemon threads when the Sync request ends, so a
+        # background notify never reaches Share and recipients keep the old card.
+        # Wait here until Share has the contact ids queued and has started the push.
+        from app.services.share_sync_service import sync_share_app_contact_changes
+
+        try:
+            share_result = sync_share_app_contact_changes(account_email, person_ids)
+        except Exception as exc:
+            share_result = {"ok": False, "reason": _clean(str(exc)) or "share_sync_failed"}
+        record_share_sync_result(account_email, person_ids, share_result)
         _log_mobile_editor_sync(
-            f"Mobile editor sync scheduled Share notify for {len(person_ids)} contact(s)"
+            f"Mobile editor sync notified Share for {len(person_ids)} contact(s): "
+            f"{_clean((share_result or {}).get('reason')) or 'ok'}"
         )
 
     download_result = {
@@ -13584,6 +13614,12 @@ def sync_google_contact_changes(
                 _prune_local_contacts_missing_google_ids(conn, live_google_ids)
             )
         _queue_google_restore_for_cfs_contacts(conn, restore_contact_ids)
+        if _is_mobile_data_root():
+            created_count += _import_google_contacts_missing_on_mobile(
+                conn,
+                access_token,
+                groups_map,
+            )
         if stale_duplicate_ids:
             conn.execute(
                 """
@@ -13694,7 +13730,114 @@ def _import_membership_names(conn, fields_text: str, meetings_text: str, group_n
     ]
 
 
-def _insert_imported_google_person(conn, person: dict, groups_map: dict[str, str]) -> bool:
+def _list_live_google_connection_resource_names(access_token: str) -> list[str]:
+    """Every live Google contact id, ignoring the saved sync token."""
+    names: list[str] = []
+    page_token = ""
+    while True:
+        params = {
+            "personFields": "metadata",
+            "pageSize": 1000,
+            "sources": "READ_SOURCE_TYPE_CONTACT",
+        }
+        if page_token:
+            params["pageToken"] = page_token
+        url = f"{GOOGLE_PEOPLE_BASE_URL}/people/me/connections?{urlencode(params)}"
+        payload = (
+            _mobile_people_get_json(url, access_token)
+            if _is_mobile_data_root()
+            else _api_get_json(url, access_token)
+        )
+        for person in payload.get("connections") or []:
+            if (person.get("metadata") or {}).get("deleted"):
+                continue
+            resource_name = _clean(person.get("resourceName"))
+            if resource_name:
+                names.append(resource_name)
+        page_token = str(payload.get("nextPageToken") or "")
+        if not page_token:
+            break
+    return names
+
+
+def _drive_contact_ids_by_google_id(access_token: str) -> dict[str, int]:
+    """Map Google person ids to the contact numbers Drive already uses."""
+    try:
+        storage = _ensure_shared_drive_storage(access_token, contact_only=True)
+        payload = _drive_load_contacts_manifest_cached(access_token, storage)
+    except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    entries = payload.get("contacts")
+    if not entries and isinstance(payload.get("tables"), dict):
+        entries = (payload.get("tables") or {}).get("contacts")
+    mapping: dict[str, int] = {}
+    for item in entries or []:
+        if not isinstance(item, dict):
+            continue
+        google_contact_id = _clean(item.get("google_contact_id"))
+        try:
+            contact_id = int(item.get("id") or 0)
+        except (TypeError, ValueError):
+            contact_id = 0
+        if google_contact_id and contact_id > 0:
+            mapping[google_contact_id] = contact_id
+    return mapping
+
+
+def _import_google_contacts_missing_on_mobile(conn, access_token: str, groups_map: dict[str, str]) -> int:
+    """Add Google contacts this phone copy never received.
+
+    Desktop keeps Google-only cards out of CFS. The phone book is a copy of
+    that same Google list, so a card missing locally stays missing forever if
+    we only apply the incremental sync token.
+    """
+    local_ids = {
+        _clean(row["google_contact_id"])
+        for row in conn.execute("SELECT google_contact_id FROM contacts")
+        if _clean(row["google_contact_id"])
+    }
+    try:
+        remote_ids = _list_live_google_connection_resource_names(access_token)
+    except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+        _LOGGER.warning("Could not list Google contacts to fill phone gaps: %s", exc)
+        return 0
+    missing = [resource_name for resource_name in remote_ids if resource_name not in local_ids]
+    if not missing:
+        return 0
+    drive_ids = _drive_contact_ids_by_google_id(access_token)
+    inserted = 0
+    for resource_name in missing:
+        url = (
+            f"{GOOGLE_PEOPLE_BASE_URL}/{resource_name}?"
+            f"{urlencode({'personFields': _MOBILE_IMPORT_PERSON_FIELDS})}"
+        )
+        try:
+            person = _mobile_people_get_json(url, access_token)
+        except (HTTPError, URLError, OSError, RuntimeError, sqlite3.Error, KeyError, TypeError, ValueError) as exc:
+            _LOGGER.warning("Could not download missing phone contact %s: %s", resource_name, exc)
+            continue
+        preferred_id = drive_ids.get(resource_name)
+        if preferred_id and conn.execute(
+            "SELECT 1 FROM contacts WHERE id = ?",
+            (int(preferred_id),),
+        ).fetchone():
+            preferred_id = None
+        if _insert_imported_google_person(conn, person, groups_map, contact_id=preferred_id):
+            inserted += 1
+    if inserted:
+        _LOGGER.warning("Phone import added %s Google contacts that were missing locally", inserted)
+    return inserted
+
+
+def _insert_imported_google_person(
+    conn,
+    person: dict,
+    groups_map: dict[str, str],
+    *,
+    contact_id: int | None = None,
+) -> bool:
     names = person.get("names") or []
     display_name = _primary_text(names, "displayName")
     family_name = _primary_text(names, "familyName")
@@ -13743,9 +13886,7 @@ def _insert_imported_google_person(conn, person: dict, groups_map: dict[str, str
     if existing:
         return False
 
-    cursor = conn.execute(
-        """
-        INSERT INTO contacts (
+    insert_columns = """
           selected,
           google_contact_id,
           etag,
@@ -13762,9 +13903,9 @@ def _insert_imported_google_person(conn, person: dict, groups_map: dict[str, str
           mtg_home_elder_flag,
           meets_in_state,
           do_not_print
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (
+    """
+    insert_values = """?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?"""
+    insert_params: list = [
             "",
             resource_name,
             etag,
@@ -13781,9 +13922,20 @@ def _insert_imported_google_person(conn, person: dict, groups_map: dict[str, str
             _mtg_home_elder_flag_from_user_defined(user_defined),
             _meets_in_state_from_user_defined(user_defined),
             _do_not_print_from_user_defined(user_defined),
-        ),
+    ]
+    if contact_id:
+        insert_columns = "id," + insert_columns
+        insert_values = "?," + insert_values
+        insert_params.insert(0, int(contact_id))
+    cursor = conn.execute(
+        f"""
+        INSERT INTO contacts (
+          {insert_columns}
+        ) VALUES ({insert_values})
+        """,
+        tuple(insert_params),
     )
-    contact_id = int(cursor.lastrowid)
+    contact_id = int(contact_id or cursor.lastrowid)
 
     stored_labels = _cfs_relation_labels_from_user_defined(user_defined)
     for index, relation in enumerate(person.get("relations") or [], start=1):

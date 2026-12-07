@@ -11,7 +11,7 @@
       >Sync</button>
     </form>
   {% endif %}
-  <a class="mobile-bottom-nav-link{% if request.url.path.startswith('/m/contacts') and not request.url.path.startswith('/m/pending-edits') %} is-active{% endif %}" href="/m/contacts/">Contacts</a>
+  <a class="mobile-bottom-nav-link{% if request.url.path.startswith('/m/contacts') and not request.url.path.startswith('/m/pending-edits') %} is-active{% endif %}" href="/m/contacts/">Contacts{% if contact_count is not none %} - {{ contact_count }}{% endif %}</a>
   <a
     class="mobile-bottom-nav-link{% if request.url.path.startswith('/auth/logout') %} is-active{% endif %}"
     href="/auth/logout"

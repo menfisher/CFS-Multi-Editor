@@ -59,6 +59,19 @@ def mobile_records_edits_to_pending_list(request=None) -> bool:
     return mobile_is_non_editor(request)
 
 
+def mobile_contact_count() -> int | None:
+    """How many contacts this phone copy has stored. None if the database is not ready."""
+    try:
+        from app.database import fetch_one
+
+        row = fetch_one("SELECT COUNT(*) AS count FROM contacts")
+    except Exception:
+        return None
+    if not row:
+        return 0
+    return int(row["count"] or 0)
+
+
 def mobile_access_context(request=None) -> dict:
     state = (get_google_sync_summary().get("state") or {})
     role = normalize_access_role(get_current_access_role())
@@ -79,4 +92,5 @@ def mobile_access_context(request=None) -> dict:
         "is_mobile_editor": mobile_is_editor(request),
         "show_pending_edits_nav": non_editor,
         "sync_needs_attention": mobile_is_editor(request) and _mobile_editor_needs_sync(),
+        "contact_count": mobile_contact_count(),
     }

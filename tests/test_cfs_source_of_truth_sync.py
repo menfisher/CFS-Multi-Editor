@@ -144,6 +144,39 @@ class CfsSourceOfTruthSyncTests(unittest.TestCase):
         self.assertEqual(int(count), 0)
         self.assertEqual(result["created_count"], 0)
 
+    def test_mobile_imports_google_contact_missing_from_the_phone(self) -> None:
+        person = {
+            "resourceName": "people/c530",
+            "etag": "etag",
+            "names": [{"familyName": "Jernigan", "givenName": "Shirley"}],
+            "metadata": {},
+        }
+        with (
+            patch.object(gss, "_is_mobile_data_root", return_value=True),
+            patch.object(
+                gss,
+                "_list_live_google_connection_resource_names",
+                return_value=["people/c530"],
+            ),
+            patch.object(gss, "_mobile_people_get_json", return_value=person),
+            patch.object(
+                gss,
+                "_drive_contact_ids_by_google_id",
+                return_value={"people/c530": 14568},
+            ),
+        ):
+            with get_connection() as conn:
+                added = gss._import_google_contacts_missing_on_mobile(conn, "tok", {})
+                conn.commit()
+                row = conn.execute(
+                    "SELECT id, family_name, given_name, google_contact_id FROM contacts"
+                ).fetchone()
+        self.assertEqual(added, 1)
+        self.assertEqual(int(row["id"]), 14568)
+        self.assertEqual(row["family_name"], "Jernigan")
+        self.assertEqual(row["given_name"], "Shirley")
+        self.assertEqual(row["google_contact_id"], "people/c530")
+
 
 if __name__ == "__main__":
     unittest.main()
