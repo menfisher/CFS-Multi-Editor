@@ -72,6 +72,8 @@ body.mobile-nav-shell {
 
 .mobile-list-title-row h1 {
   margin: 0;
+  min-width: 0;
+  white-space: nowrap;
 }
 
 .mobile-clear-filters {
