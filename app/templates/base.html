@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>{% block title %}Contacts Website{% endblock %}</title>
     <link rel="icon" href="/favicon.ico" sizes="any">
-    <link rel="stylesheet" href="/static/css/app.css?v=405">
+    <link rel="stylesheet" href="/static/css/app.css?v=406">
   </head>
   <body class="{% block body_class %}{% endblock %}">
     {% set current_path = request.url.path if request is defined else '' %}
@@ -29,9 +29,9 @@
           </div>
         </details>
         <nav class="site-nav">
-          <a class="{% if current_path == '/presets/google-connect' %}site-nav-link-active{% endif %}" href="/presets/google-connect">Google Connect</a>
+          <a class="{% if current_path.startswith('/presets/google-connect') %}site-nav-link-active{% endif %}" href="/presets/google-connect" {% if current_path.startswith('/presets/google-connect') %}aria-current="page"{% endif %}>Google Connect</a>
           <details class="site-nav-dropdown" data-site-nav-dropdown>
-            <summary class="site-nav-dropdown-trigger">File</summary>
+            <summary class="site-nav-dropdown-trigger {% if current_path.startswith('/google/import') %}site-nav-link-active{% endif %}" {% if current_path.startswith('/google/import') %}aria-current="page"{% endif %}>File</summary>
             <div class="site-nav-dropdown-menu site-nav-dropdown-menu-left">
               <a class="site-nav-dropdown-item" href="/google/import?return_to=%2Fcontacts%2F">Import</a>
               <div class="site-nav-submenu">
@@ -53,13 +53,13 @@
               </div>
             </div>
           </details>
-          <a class="{% if current_path == '/contacts' or (current_path.startswith('/contacts/') and current_path != '/contacts/edit-list') %}site-nav-link-active{% endif %}" href="/contacts/">Contacts</a>
-          <a class="{% if current_path.startswith('/meetings/') and current_path != '/meetings/edit-list' %}site-nav-link-active{% endif %}" href="/meetings/v2/sections">Meeting Data</a>
-          <a class="{% if current_path.startswith('/address-book/') %}site-nav-link-active{% endif %}" href="/address-book/pdf">Address Book</a>
-          <a class="{% if current_path == '/field-list' %}site-nav-link-active{% endif %}" href="/field-list">Field List</a>
-          <a class="{% if current_path == '/changes-list' %}site-nav-link-active{% endif %}" href="/changes-list">Pending Edits</a>
+          <a class="{% if current_path == '/contacts' or (current_path.startswith('/contacts/') and current_path != '/contacts/edit-list') %}site-nav-link-active{% endif %}" href="/contacts/" {% if current_path == '/contacts' or (current_path.startswith('/contacts/') and current_path != '/contacts/edit-list') %}aria-current="page"{% endif %}>Contacts</a>
+          <a class="{% if current_path.startswith('/meetings/') and current_path != '/meetings/edit-list' %}site-nav-link-active{% endif %}" href="/meetings/v2/sections" {% if current_path.startswith('/meetings/') and current_path != '/meetings/edit-list' %}aria-current="page"{% endif %}>Meeting Data</a>
+          <a class="{% if current_path.startswith('/address-book/') %}site-nav-link-active{% endif %}" href="/address-book/pdf" {% if current_path.startswith('/address-book/') %}aria-current="page"{% endif %}>Address Book</a>
+          <a class="{% if current_path == '/field-list' or current_path.startswith('/field-list/') %}site-nav-link-active{% endif %}" href="/field-list" {% if current_path == '/field-list' or current_path.startswith('/field-list/') %}aria-current="page"{% endif %}>Field List</a>
+          <a class="{% if current_path == '/changes-list' or current_path.startswith('/changes-list/') %}site-nav-link-active{% endif %}" href="/changes-list" {% if current_path == '/changes-list' or current_path.startswith('/changes-list/') %}aria-current="page"{% endif %}>Pending Edits</a>
           <details class="site-nav-dropdown" data-site-nav-dropdown>
-            <summary class="site-nav-dropdown-trigger {% if current_path == '/contacts/edit-list' or current_path == '/meetings/edit-list' %}site-nav-link-active{% endif %}">Edit Lists</summary>
+            <summary class="site-nav-dropdown-trigger {% if current_path == '/contacts/edit-list' or current_path == '/meetings/edit-list' %}site-nav-link-active{% endif %}" {% if current_path == '/contacts/edit-list' or current_path == '/meetings/edit-list' %}aria-current="page"{% endif %}>Edit Lists</summary>
             <div class="site-nav-dropdown-menu site-nav-dropdown-menu-left">
               <a class="site-nav-dropdown-item {% if current_path == '/contacts/edit-list' %}is-active{% endif %}" href="/contacts/edit-list">Contacts Edit List</a>
               <a class="site-nav-dropdown-item {% if current_path == '/meetings/edit-list' %}is-active{% endif %}" href="/meetings/edit-list">Meeting Data Edit List</a>

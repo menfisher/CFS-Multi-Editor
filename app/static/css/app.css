@@ -1760,9 +1760,19 @@ a {
   color: #114b4f;
 }
 
-.site-nav-link-active {
-  color: #114b4f;
-  font-weight: inherit;
+.site-header nav a.site-nav-link-active,
+.site-header .site-nav-dropdown-trigger.site-nav-link-active {
+  color: #0e3d40;
+  background: #fffdf8;
+  border-radius: 8px;
+  padding: 3px 8px;
+  box-shadow: inset 0 -3px 0 #0e6b56;
+}
+
+.site-header nav a.site-nav-link-active:hover,
+.site-header .site-nav-dropdown-trigger.site-nav-link-active:hover {
+  color: #0e3d40;
+  background: #fffdf8;
 }
 
 .site-nav-dropdown-menu {
