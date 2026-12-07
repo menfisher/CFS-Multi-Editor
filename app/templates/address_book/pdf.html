@@ -411,7 +411,7 @@
           <div class="address-book-pdf-insert-choice-row">
             <label class="address-book-pdf-check-row address-book-pdf-insert-include-row">
               <input type="checkbox" data-address-book-pdf-insert-include>
-              <span>Add list</span>
+              <span>Workers list</span>
             </label>
             <button
               type="button"
@@ -425,11 +425,27 @@
               type="button"
               class="contact-notes-info-button address-book-pdf-insert-info-button"
               data-address-book-pdf-insert-info-open
-              aria-label="About Add list"
-              title="About Add list"
+              aria-label="About Workers list"
+              title="About Workers list"
             >
               <span aria-hidden="true">i</span>
             </button>
+          </div>
+          <div class="address-book-pdf-calendar-block">
+            <label class="address-book-pdf-check-row address-book-pdf-calendar-include-row">
+              <input type="checkbox" name="include_calendar" value="1" data-address-book-pdf-calendar-include {% if address_book_settings.include_calendar %}checked{% endif %}>
+              <span>Calendar</span>
+            </label>
+            <div class="address-book-pdf-calendar-placement" role="radiogroup" aria-label="Calendar placement">
+              <label>
+                <input type="radio" name="calendar_placement" value="before_toc" {% if address_book_settings.calendar_placement != "after_index" %}checked{% endif %}>
+                <span>Before TOC</span>
+              </label>
+              <label>
+                <input type="radio" name="calendar_placement" value="after_index" {% if address_book_settings.calendar_placement == "after_index" %}checked{% endif %}>
+                <span>After Index</span>
+              </label>
+            </div>
           </div>
           <div class="address-book-pdf-insert-summary" data-address-book-pdf-insert-summary hidden></div>
         </div>
@@ -535,8 +551,8 @@
         </div>
         <div class="address-book-pdf-cover-tool">
           <label class="form-label" for="address-book-pdf-cover-file">
-            Picture
-            <input id="address-book-pdf-cover-file" type="file" accept="image/*" data-address-book-pdf-cover-file>
+            Picture or PDF
+            <input id="address-book-pdf-cover-file" type="file" accept="image/*,.pdf,application/pdf" data-address-book-pdf-cover-file>
           </label>
           <label class="form-label address-book-pdf-cover-zoom-field" for="address-book-pdf-cover-zoom">
             Zoom
@@ -674,8 +690,8 @@
   <dialog class="app-modal" id="address-book-insert-info-modal" data-address-book-pdf-insert-info-modal aria-labelledby="address-book-insert-info-title">
     <form method="dialog" class="app-modal-panel">
       <div class="app-modal-header">
-        <h3 class="app-modal-title" id="address-book-insert-info-title">Add list</h3>
-        <p class="app-modal-copy">List will print before the Table of Contents</p>
+        <h3 class="app-modal-title" id="address-book-insert-info-title">Workers list</h3>
+        <p class="app-modal-copy">Workers list will print before the Table of Contents</p>
       </div>
       <div class="app-modal-actions">
         <button type="submit" class="contact-card-button contact-card-button-edit" value="close">OK</button>
@@ -705,5 +721,5 @@
 
 {% block extra_scripts %}
   <script src="https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.min.js"></script>
-  <script src="/static/js/address_book_pdf.js?v=99"></script>
+  <script src="/static/js/address_book_pdf.js?v=100"></script>
 {% endblock %}

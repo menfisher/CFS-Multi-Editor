@@ -74,6 +74,8 @@ ADDRESS_BOOK_SETTING_KEYS = (
     "field_separator_pages",
     "field_separator_font_size_pt",
     "double_column_index",
+    "include_calendar",
+    "calendar_placement",
     "selected_field_name",
     "selected_meeting_name",
     "selected_contact_id",
@@ -171,6 +173,8 @@ def _default_address_book_settings() -> dict[str, Any]:
         "field_separator_pages": 0,
         "field_separator_font_size_pt": 0.0,
         "double_column_index": 0,
+        "include_calendar": 0,
+        "calendar_placement": "before_toc",
         "selected_field_name": "",
         "selected_meeting_name": "",
         "selected_contact_id": 0,
@@ -384,6 +388,8 @@ def _normalize_address_book_settings_values(values: dict[str, Any] | None, fallb
             36.0,
         ),
         "double_column_index": _setting_flag(source, fallback_values, "double_column_index"),
+        "include_calendar": _setting_flag(source, fallback_values, "include_calendar"),
+        "calendar_placement": _clean(_setting_value(source, fallback_values, "calendar_placement")).lower(),
         "selected_field_name": _clean(_setting_value(source, fallback_values, "selected_field_name")),
         "selected_meeting_name": _clean(_setting_value(source, fallback_values, "selected_meeting_name")),
         "selected_contact_id": _coerce_int(_setting_value(source, fallback_values, "selected_contact_id"), fallback_values["selected_contact_id"], 0, 10_000_000),
@@ -402,6 +408,9 @@ def _normalize_address_book_settings_values(values: dict[str, Any] | None, fallb
         normalized["print_order_mode"] = fallback_values["print_order_mode"]
     if normalized["meeting_page_mode"] not in {"one_meeting", "complete_meetings"}:
         normalized["meeting_page_mode"] = fallback_values["meeting_page_mode"]
+    if normalized["calendar_placement"] not in {"before_toc", "after_index"}:
+        fallback_placement = _clean(fallback_values.get("calendar_placement")).lower()
+        normalized["calendar_placement"] = fallback_placement if fallback_placement in {"before_toc", "after_index"} else "before_toc"
     normalized["id"] = 1
     return normalized
 
@@ -541,6 +550,20 @@ def ensure_address_book_settings() -> None:
                 """
                 ALTER TABLE address_book_settings
                 ADD COLUMN double_column_index INTEGER NOT NULL DEFAULT 0
+                """
+            )
+        if "include_calendar" not in settings_columns:
+            conn.execute(
+                """
+                ALTER TABLE address_book_settings
+                ADD COLUMN include_calendar INTEGER NOT NULL DEFAULT 0
+                """
+            )
+        if "calendar_placement" not in settings_columns:
+            conn.execute(
+                """
+                ALTER TABLE address_book_settings
+                ADD COLUMN calendar_placement TEXT NOT NULL DEFAULT 'before_toc'
                 """
             )
         conn.execute(
@@ -2819,6 +2842,8 @@ def save_address_book_settings(values: dict[str, Any]) -> dict[str, Any]:
               field_separator_pages = ?,
               field_separator_font_size_pt = ?,
               double_column_index = ?,
+              include_calendar = ?,
+              calendar_placement = ?,
               updated_at = ?
             WHERE id = 1
             """,
@@ -2866,6 +2891,8 @@ def save_address_book_settings(values: dict[str, Any]) -> dict[str, Any]:
                 normalized["field_separator_pages"],
                 normalized["field_separator_font_size_pt"],
                 normalized["double_column_index"],
+                normalized["include_calendar"],
+                normalized["calendar_placement"],
                 _now_text(),
             ),
         )
@@ -4927,6 +4954,8 @@ FIELD_LIST_SHARED_SETTING_KEYS = (
     "field_separator_pages",
     "field_separator_font_size_pt",
     "double_column_index",
+    "include_calendar",
+    "calendar_placement",
 )
 
 

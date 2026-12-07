@@ -757,6 +757,8 @@ def _ensure_field_list_tables(conn: sqlite3.Connection) -> None:
           field_separator_pages INTEGER NOT NULL DEFAULT 0,
           field_separator_font_size_pt REAL NOT NULL DEFAULT 0,
           double_column_index INTEGER NOT NULL DEFAULT 0,
+          include_calendar INTEGER NOT NULL DEFAULT 0,
+          calendar_placement TEXT NOT NULL DEFAULT 'before_toc',
           created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
           updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         )
@@ -802,6 +804,8 @@ def _ensure_field_list_tables(conn: sqlite3.Connection) -> None:
         ("field_separator_pages", "INTEGER", "0"),
         ("field_separator_font_size_pt", "REAL", "0"),
         ("double_column_index", "INTEGER", "0"),
+        ("include_calendar", "INTEGER", "0"),
+        ("calendar_placement", "TEXT", "'before_toc'"),
     ]:
         if settings_columns and column_name not in settings_columns:
             conn.execute(

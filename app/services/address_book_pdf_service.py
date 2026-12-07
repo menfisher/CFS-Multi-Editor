@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import calendar
 import json
 import math
 import re
@@ -580,12 +581,24 @@ class _PdfImage:
 
 
 @dataclass
+class _PdfFill:
+    x: float
+    y: float
+    width: float
+    height: float
+    color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    stroke: tuple[float, float, float] | None = (0.0, 0.0, 0.0)
+    stroke_width: float = 0.6
+
+
+@dataclass
 class _PdfPage:
     width: float
     height: float
     lines: list[_PdfLine] = field(default_factory=list)
     rules: list[_PdfRule] = field(default_factory=list)
     images: list[_PdfImage] = field(default_factory=list)
+    fills: list[_PdfFill] = field(default_factory=list)
 
 
 @dataclass
@@ -703,6 +716,19 @@ class _PdfWriter:
                         font_names[style] = fontname
                 for image in page_data.images:
                     _fitz_insert_page_image(page, image, page_h, fitz)
+                for fill in page_data.fills:
+                    rect = fitz.Rect(
+                        fill.x,
+                        page_h - fill.y - fill.height,
+                        fill.x + fill.width,
+                        page_h - fill.y,
+                    )
+                    page.draw_rect(
+                        rect,
+                        color=fill.stroke,
+                        fill=fill.color,
+                        width=fill.stroke_width if fill.stroke else 0,
+                    )
                 for rule in page_data.rules:
                     page.draw_line(
                         fitz.Point(rule.x1, page_h - rule.y1),
@@ -823,6 +849,8 @@ class _PdfWriter:
                     content_parts.append(
                         f"q {image.width:.2f} 0 0 {image.height:.2f} {image.x:.2f} {image.y:.2f} cm /Im{index} Do Q"
                     )
+            for fill in page.fills:
+                content_parts.append(_pdf_fill_content(fill))
             for rule in page.rules:
                 content_parts.append(
                     f"q {rule.width:.2f} w {rule.x1:.2f} {rule.y1:.2f} m {rule.x2:.2f} {rule.y2:.2f} l S Q"
@@ -2255,6 +2283,22 @@ def _shift_page_x(page: _PdfPage, dx: float) -> None:
         rule.x2 += dx
     for image in page.images:
         image.x += dx
+    for fill in page.fills:
+        fill.x += dx
+
+
+def _pdf_fill_content(fill: _PdfFill) -> str:
+    red, green, blue = fill.color
+    parts = [f"q {red:.3f} {green:.3f} {blue:.3f} rg"]
+    paint = "f"
+    if fill.stroke and fill.stroke_width > 0:
+        stroke_red, stroke_green, stroke_blue = fill.stroke
+        parts.append(
+            f"{stroke_red:.3f} {stroke_green:.3f} {stroke_blue:.3f} RG {fill.stroke_width:.2f} w"
+        )
+        paint = "B"
+    parts.append(f"{fill.x:.2f} {fill.y:.2f} {fill.width:.2f} {fill.height:.2f} re {paint} Q")
+    return " ".join(parts)
 
 
 def _mirror_side_spiral_even_page_margins(
@@ -2401,6 +2445,25 @@ def _clone_page_into_slot(
                 )
             )
 
+    for fill in source.fills:
+        if rotate_180:
+            fill_x = slot_x + source.width - fill.x - fill.width + content_offset_x
+            fill_y = slot_y + source.height - fill.y - fill.height
+        else:
+            fill_x = slot_x + fill.x + content_offset_x
+            fill_y = slot_y + fill.y
+        dest.fills.append(
+            _PdfFill(
+                fill_x,
+                fill_y,
+                fill.width,
+                fill.height,
+                color=fill.color,
+                stroke=fill.stroke,
+                stroke_width=fill.stroke_width,
+            )
+        )
+
     for line in source.lines:
         line_width = line.width or _text_width(line.text, line.size, font_family)
         if rotate_180:
@@ -2473,6 +2536,299 @@ def _impose_pages_to_letter(
     return imposed_pages
 
 
+_CALENDAR_MONTHS = (
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+)
+
+
+def _center_text_x(
+    text: str,
+    size: float,
+    page_width: float,
+    margin_left: float,
+    margin_right: float,
+    font_family: str,
+    *,
+    bold: bool = False,
+) -> float:
+    width = _text_width(text, size, font_family, bold=bold)
+    printable = max(0.0, page_width - margin_left - margin_right)
+    return margin_left + max(0.0, (printable - width) / 2)
+
+
+def _fit_bold_size(text: str, max_width: float, preferred: float, font_family: str, minimum: float = 2.4) -> float:
+    size = max(minimum, preferred)
+    if max_width <= 1:
+        return minimum
+    while size > minimum and _text_width(text, size, font_family, bold=True) > max_width:
+        size *= 0.92
+    return size
+
+
+def _sunday_first_weeks(year: int, month: int) -> list[list[int]]:
+    return calendar.Calendar(firstweekday=calendar.SUNDAY).monthdayscalendar(year, month)
+
+
+def _calendar_outside_back_blank_count(pages_before: int, calendar_count: int = 2) -> int:
+    """Blank pages that put the last calendar on the stapled book's outside back cover.
+
+    A folded signature is a multiple of 8. The last page of that signature is the
+    outside back cover, and the page before it is the inside of that cover.
+    """
+    occupied = max(0, int(pages_before)) + max(0, int(calendar_count))
+    padded = int(math.ceil(max(1, occupied) / 8.0) * 8)
+    return max(0, padded - occupied)
+
+
+def _draw_month_card(
+    page: _PdfPage,
+    *,
+    year: int,
+    month: int,
+    x: float,
+    y: float,
+    card_width: float,
+    card_height: float,
+    font_family: str,
+) -> None:
+    pad = max(1.4, min(card_width, card_height) * 0.045)
+    inner_left = x + pad
+    inner_right = x + card_width - pad
+    inner_top = y + card_height - pad
+    inner_bottom = y + pad
+    inner_width = max(1.0, inner_right - inner_left)
+    inner_height = max(1.0, inner_top - inner_bottom)
+    column_width = inner_width / 7.0
+    month_name = _CALENDAR_MONTHS[month - 1]
+    name_size = _fit_bold_size(month_name, inner_width, inner_height * 0.145, font_family)
+    header_size = _fit_bold_size("W", column_width * 0.9, inner_height * 0.085, font_family)
+    day_size = _fit_bold_size("30", column_width * 0.92, inner_height * 0.09, font_family)
+    name_width = _text_width(month_name, name_size, font_family, bold=True)
+    page.lines.append(
+        _PdfLine(
+            month_name,
+            inner_left + max(0.0, (inner_width - name_width) / 2.0),
+            inner_top - name_size,
+            name_size,
+            bold=True,
+        )
+    )
+    header_y = inner_top - name_size - (name_size * 0.38) - header_size
+    rule_y = header_y - max(0.8, header_size * 0.28)
+    weeks_top = rule_y - max(0.6, day_size * 0.2)
+    row_step = max(1.0, (weeks_top - inner_bottom) / 6.0)
+    if day_size > row_step * 0.86:
+        day_size = max(2.2, row_step * 0.86)
+        header_size = min(header_size, day_size)
+        header_y = inner_top - name_size - (name_size * 0.38) - header_size
+        rule_y = header_y - max(0.6, header_size * 0.28)
+        weeks_top = rule_y - max(0.4, day_size * 0.15)
+        row_step = max(1.0, (weeks_top - inner_bottom) / 6.0)
+    for index, letter in enumerate("SMTWTFS"):
+        letter_width = _text_width(letter, header_size, font_family, bold=True)
+        page.lines.append(
+            _PdfLine(
+                letter,
+                inner_left + (index * column_width) + ((column_width - letter_width) / 2.0),
+                header_y,
+                header_size,
+                bold=True,
+            )
+        )
+    page.rules.append(_PdfRule(inner_left, rule_y, inner_right, rule_y, max(0.3, card_width * 0.008)))
+    weeks = _sunday_first_weeks(year, month)
+    for week_index, week in enumerate(weeks[:6]):
+        baseline = weeks_top - ((week_index + 1) * row_step) + max(0.0, row_step - day_size) * 0.15
+        for day_index, day in enumerate(week):
+            if not day:
+                continue
+            label = str(day)
+            label_width = _text_width(label, day_size, font_family, bold=True)
+            page.lines.append(
+                _PdfLine(
+                    label,
+                    inner_left + (day_index * column_width) + ((column_width - label_width) / 2.0),
+                    baseline,
+                    day_size,
+                    bold=True,
+                )
+            )
+
+
+def _calendar_footer_text(year: int, page_number: int) -> str:
+    return f"{year} - Page {page_number}"
+
+
+def _add_calendar_page_number(
+    page: _PdfPage,
+    *,
+    year: int,
+    page_number: int,
+    font_size: float,
+    margin_left: float,
+    margin_right: float,
+    margin_bottom: float,
+    font_family: str,
+) -> None:
+    text = _calendar_footer_text(year, page_number)
+    page.lines.append(
+        _PdfLine(
+            text,
+            x=_center_text_x(text, font_size, page.width, margin_left, margin_right, font_family, bold=True),
+            y=_page_footer_y(margin_bottom),
+            size=font_size,
+            bold=True,
+        )
+    )
+
+
+def _build_year_calendar_page(
+    year: int,
+    *,
+    page_width: float,
+    page_height: float,
+    margin_left: float,
+    margin_right: float,
+    margin_top: float,
+    margin_bottom: float,
+    font_family: str,
+    footer_font_size: float = 7.0,
+) -> _PdfPage:
+    """One full book page: the year, then the twelve months in a 3 by 4 grid."""
+    page = _PdfPage(page_width, page_height)
+    left = max(4.0, float(margin_left))
+    right = page_width - max(4.0, float(margin_right))
+    bottom = max(4.0, float(margin_bottom))
+    top = page_height - max(4.0, float(margin_top))
+    if right - left < 36 or top - bottom < 48:
+        left, right = 4.0, page_width - 4.0
+        bottom, top = 4.0, page_height - 4.0
+    content_width = right - left
+    content_height = top - bottom
+    year_text = str(year)
+    year_size = _fit_bold_size(
+        year_text,
+        content_width * 0.5,
+        content_height * 0.05,
+        font_family,
+        minimum=7.0,
+    )
+    year_width = _text_width(year_text, year_size, font_family, bold=True)
+    year_baseline = top - year_size - max(1.0, year_size * 0.08)
+    page.lines.append(
+        _PdfLine(
+            year_text,
+            left + max(0.0, (content_width - year_width) / 2.0),
+            year_baseline,
+            year_size,
+            bold=True,
+        )
+    )
+    grid_top = year_baseline - max(2.0, year_size * 0.16)
+    footer_top = _page_footer_y(margin_bottom) + max(4.0, float(footer_font_size)) + 7.0
+    grid_bottom = max(bottom, footer_top + 2.0)
+    if grid_top - grid_bottom < 60.0:
+        grid_bottom = bottom
+    grid_height = max(1.0, grid_top - grid_bottom)
+    columns = 3
+    rows = 4
+    gap_x = max(2.0, content_width * 0.028)
+    gap_y = max(2.0, grid_height * 0.02)
+    card_width = (content_width - gap_x * (columns - 1)) / columns
+    card_height = (grid_height - gap_y * (rows - 1)) / rows
+    shadow = max(1.1, min(card_width, card_height) * 0.045)
+    # Keep each drop shadow inside the page, clear of the next card, and above the page number.
+    shadow_room = max(0.8, grid_bottom - footer_top)
+    shadow = min(shadow, gap_x * 0.85, gap_y * 0.85, shadow_room, (page_width - right) * 0.8)
+    for index in range(12):
+        column = index % columns
+        row = index // columns
+        card_x = left + column * (card_width + gap_x)
+        card_y = grid_top - ((row + 1) * card_height) - (row * gap_y)
+        page.fills.append(
+            _PdfFill(
+                card_x + shadow,
+                card_y - shadow,
+                card_width,
+                card_height,
+                color=(0.62, 0.62, 0.62),
+                stroke=None,
+                stroke_width=0,
+            )
+        )
+        page.fills.append(
+            _PdfFill(
+                card_x,
+                card_y,
+                card_width,
+                card_height,
+                color=(1.0, 1.0, 1.0),
+                stroke=(0.0, 0.0, 0.0),
+                stroke_width=max(0.45, min(1.1, card_width * 0.012)),
+            )
+        )
+        _draw_month_card(
+            page,
+            year=year,
+            month=index + 1,
+            x=card_x,
+            y=card_y,
+            card_width=card_width,
+            card_height=card_height,
+            font_family=font_family,
+        )
+    return page
+
+
+def _build_calendar_pages(
+    *,
+    page_width: float,
+    page_height: float,
+    margin_left: float,
+    margin_right: float,
+    margin_top: float,
+    margin_bottom: float,
+    font_family: str,
+    year: int,
+    footer_font_size: float = 7.0,
+) -> list[_PdfPage]:
+    return [
+        _build_year_calendar_page(
+            year,
+            page_width=page_width,
+            page_height=page_height,
+            margin_left=margin_left,
+            margin_right=margin_right,
+            margin_top=margin_top,
+            margin_bottom=margin_bottom,
+            font_family=font_family,
+            footer_font_size=footer_font_size,
+        ),
+        _build_year_calendar_page(
+            year + 1,
+            page_width=page_width,
+            page_height=page_height,
+            margin_left=margin_left,
+            margin_right=margin_right,
+            margin_top=margin_top,
+            margin_bottom=margin_bottom,
+            font_family=font_family,
+            footer_font_size=footer_font_size,
+        ),
+    ]
+
+
 def build_address_book_pdf(
     *,
     fields: list[dict],
@@ -2504,6 +2860,9 @@ def build_address_book_pdf(
     insert_file_width: int | str = 0,
     insert_file_height: int | str = 0,
     insert_file_crop: object = None,
+    include_calendar: bool = False,
+    calendar_placement: str = "before_toc",
+    calendar_year: int | None = None,
     paper_book_binding: str = "",
     paper_book_cut_marks: bool = True,
 ) -> bytes:
@@ -3337,14 +3696,68 @@ def build_address_book_pdf(
         margin_top=margin_top,
         margin_bottom=margin_bottom,
     )
-    insert_page_count = len(insert_pages)
+    calendar_pages: list[_PdfPage] = []
+    try:
+        first_calendar_year = int(calendar_year) if calendar_year else datetime.now().year
+    except (TypeError, ValueError):
+        first_calendar_year = datetime.now().year
+    if include_calendar:
+        calendar_pages = _build_calendar_pages(
+            page_width=page_width,
+            page_height=page_height,
+            margin_left=margin_left,
+            margin_right=margin_right,
+            margin_top=margin_top,
+            margin_bottom=margin_bottom,
+            font_family=font_family,
+            year=first_calendar_year,
+            footer_font_size=book_font_size,
+        )
+    calendar_before_toc = _clean(calendar_placement).lower() != "after_index"
+    leading_calendar_pages = calendar_pages if calendar_before_toc else []
+    trailing_calendar_pages = [] if calendar_before_toc else calendar_pages
+    # Pages before the TOC, other than the cover: added list, then calendars.
+    insert_page_count = len(insert_pages) + len(leading_calendar_pages)
     compact_toc_index = bool(_clean(paper_book_binding))
     index_toc_entry = (
         _TocEntry(field_name="", meeting_heading="Index", page=content_page_count + 1, is_heading_only=True)
         if index_entries
         else None
     )
-    all_toc_entries = [*toc_entries, *([index_toc_entry] if index_toc_entry else [])]
+    index_page_count = 0
+    if trailing_calendar_pages and index_entries:
+        index_page_count = len(
+            _build_index_pages(
+                entries=index_entries,
+                page_width=page_width,
+                page_height=page_height,
+                margin_left=margin_left,
+                margin_right=margin_right,
+                margin_top=margin_top,
+                margin_bottom=margin_bottom,
+                base_font_size=book_font_size,
+                start_page_number=content_page_count + 1,
+                compact=compact_toc_index,
+                font_family=font_family,
+                title_font_size=layout.get("title_font_size_pt"),
+                toc_font_size=layout.get("toc_font_size_pt"),
+                index_font_size=layout.get("index_font_size_pt"),
+                two_column=double_column_index,
+            )
+        )
+    calendar_toc_entries: list[_TocEntry] = []
+    if trailing_calendar_pages:
+        first_calendar_page = content_page_count + index_page_count + 1
+        for offset, _calendar_page in enumerate(trailing_calendar_pages):
+            calendar_toc_entries.append(
+                _TocEntry(
+                    field_name="",
+                    meeting_heading=f"{first_calendar_year + offset} Calendar",
+                    page=first_calendar_page + offset,
+                    is_heading_only=True,
+                )
+            )
+    all_toc_entries = [*toc_entries, *([index_toc_entry] if index_toc_entry else []), *calendar_toc_entries]
     if all_toc_entries:
         toc_pages: list[_PdfPage] = []
         toc_page_count = 0
@@ -3478,7 +3891,64 @@ def build_address_book_pdf(
                     )
                 )
             cover_pages.append(cover_page)
-        writer.pages = cover_pages + insert_pages + toc_pages + writer.pages + index_pages
+        pages_before_calendars = (
+            len(cover_pages) + len(insert_pages) + len(toc_pages) + content_page_count + len(index_pages)
+        )
+        if trailing_calendar_pages and _clean(paper_book_binding).lower() == "stapled_folded":
+            blank_count = _calendar_outside_back_blank_count(pages_before_calendars)
+            if blank_count:
+                for entry in calendar_toc_entries:
+                    entry.page += blank_count
+                toc_pages = _build_toc_pages(
+                    entries=all_toc_entries,
+                    book_title=str(layout.get("book_title") or "Address Book"),
+                    page_width=page_width,
+                    page_height=page_height,
+                    margin_left=margin_left,
+                    margin_right=margin_right,
+                    margin_top=margin_top,
+                    margin_bottom=margin_bottom,
+                    base_font_size=book_font_size,
+                    page_offset=len(toc_pages),
+                    link_page_offset=len(toc_pages) + front_page_count + insert_page_count,
+                    compact=compact_toc_index,
+                    font_family=font_family,
+                    title_font_size=layout.get("title_font_size_pt"),
+                    toc_font_size=layout.get("toc_font_size_pt"),
+                )
+        else:
+            blank_count = 0
+        writer.pages = (
+            cover_pages
+            + insert_pages
+            + leading_calendar_pages
+            + toc_pages
+            + writer.pages
+            + index_pages
+        )
+    else:
+        blank_count = 0
+        toc_pages = []
+        writer.pages = insert_pages + leading_calendar_pages + writer.pages
+        pages_before_calendars = len(writer.pages)
+        if trailing_calendar_pages and _clean(paper_book_binding).lower() == "stapled_folded":
+            blank_count = _calendar_outside_back_blank_count(pages_before_calendars)
+    if trailing_calendar_pages:
+        printed_page = content_page_count + index_page_count + blank_count + len(toc_pages) + 1
+        for offset, calendar_page in enumerate(trailing_calendar_pages):
+            _add_calendar_page_number(
+                calendar_page,
+                year=first_calendar_year + offset,
+                page_number=printed_page + offset,
+                font_size=book_font_size,
+                margin_left=margin_left,
+                margin_right=margin_right,
+                margin_bottom=margin_bottom,
+                font_family=font_family,
+            )
+        if blank_count:
+            writer.pages.extend(_PdfPage(page_width, page_height) for _ in range(blank_count))
+        writer.pages.extend(trailing_calendar_pages)
     if _clean(paper_book_binding).lower() == "side_spiral":
         _mirror_side_spiral_even_page_margins(writer.pages, margin_left, margin_right)
     if _clean(paper_book_binding):

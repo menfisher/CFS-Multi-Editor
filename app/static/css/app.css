@@ -977,7 +977,10 @@
 
 .address-book-pdf-insert-file-block {
   display: grid;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+  row-gap: 8px;
   padding: 9px;
   border: 1px solid rgba(31, 52, 55, 0.14);
   border-radius: 8px;
@@ -985,16 +988,60 @@
 }
 
 .address-book-pdf-insert-choice-row {
-  display: flex;
+  grid-column: 1;
+  grid-row: 1;
+  display: grid;
+  grid-template-columns: auto auto;
+  justify-content: start;
   align-items: center;
-  gap: 8px;
+  column-gap: 8px;
+  row-gap: 8px;
   min-width: 0;
 }
 
 .address-book-pdf-insert-choice-row .address-book-pdf-insert-include-row {
-  flex: 0 1 auto;
-  width: auto;
+  grid-column: 1 / -1;
+  justify-self: start;
+}
+
+.address-book-pdf-calendar-block {
+  grid-column: 2;
+  grid-row: 1;
+  display: grid;
+  gap: 4px;
+  align-content: start;
+  justify-items: start;
   min-width: 0;
+}
+
+.address-book-pdf-calendar-placement {
+  display: grid;
+  gap: 2px;
+  margin-left: 26px;
+}
+
+.address-book-pdf-calendar-placement label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: #0f1719;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+
+.address-book-pdf-insert-file-block .address-book-pdf-insert-include-row,
+.address-book-pdf-insert-file-block .address-book-pdf-calendar-include-row {
+  box-sizing: border-box;
+  flex: 0 0 auto;
+  width: auto;
+  min-height: 32px;
+  padding: 6px 10px;
+  border: 1px solid rgba(31, 52, 55, 0.22);
+  border-radius: 12px;
+  background: transparent;
 }
 
 .address-book-pdf-insert-choice-row .address-book-pdf-insert-button {
@@ -1009,11 +1056,15 @@
 }
 
 .address-book-pdf-insert-choice-row .address-book-pdf-insert-info-button {
-  margin-left: auto;
+  margin-left: 0;
   min-height: 22px;
   width: 22px;
   height: 22px;
   padding: 0;
+}
+
+.address-book-pdf-insert-summary {
+  grid-column: 1 / -1;
 }
 
 .address-book-pdf-insert-button[hidden],

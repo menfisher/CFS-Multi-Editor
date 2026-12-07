@@ -271,6 +271,8 @@ def _address_book_pdf_settings_from_form(form) -> dict:
         "field_separator_pages": form.get("field_separator_pages"),
         "field_separator_font_size_pt": form.get("field_separator_font_size_pt"),
         "double_column_index": form.get("double_column_index"),
+        "include_calendar": form.get("include_calendar"),
+        "calendar_placement": form.get("calendar_placement"),
         "selected_field_name": form.get("selected_field_name"),
         "selected_meeting_name": form.get("selected_meeting_name"),
     }
@@ -281,12 +283,24 @@ def _address_book_pdf_print_settings(form, *, persist: bool = True) -> dict:
 
     The Field List page has its own checkbox for that block. The Address Book
     page does not, so a Field List import must not hide Meeting Data here.
+
+    Calendar is a print choice. Keep it even when the editor lock blocks the
+    rest of the Address Book settings, so the box is still checked after Print.
     """
     values = _address_book_pdf_settings_from_form(form)
     values["include_bible_study_union_info"] = 1
     if persist:
-        return save_address_book_settings(values)
-    return apply_address_book_settings(values)
+        saved = save_address_book_settings(values)
+    else:
+        save_address_book_settings(
+            {
+                "include_calendar": values.get("include_calendar"),
+                "calendar_placement": values.get("calendar_placement"),
+            }
+        )
+        saved = apply_address_book_settings(values)
+    mark_field_list_for_drive_export()
+    return saved
 
 
 def _address_book_pdf_can_persist() -> bool:
@@ -312,6 +326,16 @@ def _address_book_pdf_cover_options_from_form(form) -> dict:
         "cover_date_color": str(form.get("cover_date_color") or "#ffffff"),
         "cover_date_x": str(form.get("cover_date_x") or "0.5"),
         "cover_date_y": str(form.get("cover_date_y") or "0.82"),
+    }
+
+
+def _address_book_pdf_calendar_options_from_form(form) -> dict:
+    placement = str(form.get("calendar_placement") or "before_toc").strip().lower()
+    if placement not in {"before_toc", "after_index"}:
+        placement = "before_toc"
+    return {
+        "include_calendar": str(form.get("include_calendar") or "") == "1",
+        "calendar_placement": placement,
     }
 
 
@@ -506,6 +530,19 @@ async def save_address_book_pdf_print_order(request: Request):
     return JSONResponse({"ok": True})
 
 
+@router.post("/pdf/calendar")
+async def save_address_book_pdf_calendar(request: Request):
+    form = await request.form()
+    save_address_book_settings(
+        {
+            "include_calendar": form.get("include_calendar"),
+            "calendar_placement": form.get("calendar_placement"),
+        }
+    )
+    mark_field_list_for_drive_export()
+    return JSONResponse({"ok": True})
+
+
 @router.post("/pdf/print")
 async def print_address_book_pdf_page(request: Request):
     form = await request.form()
@@ -527,6 +564,7 @@ async def print_address_book_pdf_page(request: Request):
         print_order_json=str(form.get("print_order_json") or settings.get("print_order_json") or ""),
         **_address_book_pdf_cover_options_from_form(form),
         **_address_book_pdf_insert_options_from_form(form),
+        **_address_book_pdf_calendar_options_from_form(form),
     )
     filename = address_book_pdf_filename(str(form.get("book_title") or "Address Book"))
     return _redirect_after_address_book_pdf_ready(filename, pdf_bytes, saved_id)
@@ -558,6 +596,7 @@ async def print_address_book_paper_page(request: Request):
         paper_book_cut_marks=str(form.get("paper_book_cut_marks") or "1") != "0",
         **_address_book_pdf_cover_options_from_form(form),
         **_address_book_pdf_insert_options_from_form(form),
+        **_address_book_pdf_calendar_options_from_form(form),
     )
     binding_label = {
         "side_spiral": "Side_Spiral",

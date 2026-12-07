@@ -2591,27 +2591,84 @@ function installAddressBookPdfCoverModal(form) {
     updateAddressBookPdfCoverCanvas();
   };
 
-  const fileToSourceCover = (file) => new Promise((resolve, reject) => {
-    if (!file) {
-      resolve(null);
-      return;
+  const isPdfFile = (file) => {
+    const lowerName = String(file?.name || "").toLowerCase();
+    return file?.type === "application/pdf" || lowerName.endsWith(".pdf");
+  };
+
+  const ensureCoverPdfWorker = () => {
+    if (window.pdfjsLib?.GlobalWorkerOptions) {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/build/pdf.worker.min.js";
     }
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Could not read cover picture."));
-    reader.onload = () => {
-      const image = new Image();
-      image.onerror = () => reject(new Error("Could not load cover picture."));
-      image.onload = () => {
-        resolve({
-          src: String(reader.result || ""),
-          image,
-          label: file.name || "Picture",
-        });
-      };
-      image.src = String(reader.result || "");
-    };
-    reader.readAsDataURL(file);
+  };
+
+  const loadImageElement = (src) => new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onerror = () => reject(new Error("Could not load cover picture."));
+    image.onload = () => resolve(image);
+    image.src = src;
   });
+
+  const pdfFileToSourceCover = async (file) => {
+    ensureCoverPdfWorker();
+    if (!window.pdfjsLib?.getDocument) {
+      throw new Error("PDF preview is unavailable.");
+    }
+    const pdfBytes = new Uint8Array(await file.arrayBuffer());
+    const pdf = await window.pdfjsLib.getDocument({ data: pdfBytes }).promise;
+    try {
+      if (!pdf.numPages) {
+        throw new Error("This PDF has no pages.");
+      }
+      const page = await pdf.getPage(1);
+      const baseViewport = page.getViewport({ scale: 1 });
+      const scale = 2000 / Math.max(baseViewport.width, baseViewport.height, 1);
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.ceil(viewport.width));
+      canvas.height = Math.max(1, Math.ceil(viewport.height));
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        throw new Error("Could not prepare the PDF cover.");
+      }
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      await page.render({
+        canvasContext: ctx,
+        viewport,
+        intent: "display",
+      }).promise;
+      const src = canvas.toDataURL("image/jpeg", 0.92);
+      const image = await loadImageElement(src);
+      return {
+        src,
+        image,
+        label: file.name || "PDF",
+      };
+    } finally {
+      pdf.destroy?.();
+    }
+  };
+
+  const fileToSourceCover = (file) => {
+    if (!file) return Promise.resolve(null);
+    if (isPdfFile(file)) return pdfFileToSourceCover(file);
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Could not read cover picture."));
+      reader.onload = () => {
+        const src = String(reader.result || "");
+        loadImageElement(src).then((image) => {
+          resolve({
+            src,
+            image,
+            label: file.name || "Picture",
+          });
+        }).catch(reject);
+      };
+      reader.readAsDataURL(file);
+    });
+  };
 
   const sourceToCover = () => {
     if (!sourceCover?.image) return pendingCover;
@@ -2824,16 +2881,20 @@ function installAddressBookPdfCoverModal(form) {
   });
 
   fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
     try {
-      sourceCover = await fileToSourceCover(fileInput.files?.[0]);
+      sourceCover = await fileToSourceCover(file);
       cropState = { x: 0.5, y: 0.5, zoom: 1 };
       pendingCover = sourceToCover();
       if (pendingCover?.data) includeCheckbox.checked = true;
       drawPreview(sourceCover?.src || "");
-    } catch {
+    } catch (error) {
       pendingCover = null;
       sourceCover = null;
       drawPreview("");
+      if (isPdfFile(file)) {
+        window.alert(error?.message || "Could not load this PDF.");
+      }
     }
   });
 
@@ -3538,6 +3599,27 @@ function installAddressBookPdfInsertFileModal(form) {
   }
 }
 
+function installAddressBookPdfCalendarChoices() {
+  const includeCheckbox = document.querySelector("[data-address-book-pdf-calendar-include]");
+  const placementInputs = document.querySelectorAll('[name="calendar_placement"]');
+  if (!includeCheckbox || !placementInputs.length) return;
+
+  const persist = () => {
+    const body = new FormData();
+    body.set("include_calendar", includeCheckbox.checked ? "1" : "0");
+    const selected = document.querySelector('[name="calendar_placement"]:checked');
+    body.set("calendar_placement", selected?.value || "before_toc");
+    return fetch("/address-book/pdf/calendar", {
+      method: "POST",
+      body,
+      credentials: "same-origin",
+    }).catch(() => {});
+  };
+
+  includeCheckbox.addEventListener("change", persist);
+  placementInputs.forEach((input) => input.addEventListener("change", persist));
+}
+
 function installAddressBookPdfPickers() {
   const palette = document.querySelector("[data-address-book-pdf-picker]");
   const fieldSelect = document.querySelector("[data-address-book-pdf-field-picker]");
@@ -3693,6 +3775,7 @@ window.addEventListener("DOMContentLoaded", () => {
   installAddressBookPdfPrintFieldsModal(form);
   installAddressBookPdfCoverModal(form);
   installAddressBookPdfInsertFileModal(form);
+  installAddressBookPdfCalendarChoices();
   installAddressBookPdfDeleteLayoutModal(form);
   const coverIncludeCheckbox = document.querySelector("[data-address-book-pdf-cover-include]");
   coverIncludeCheckbox?.addEventListener("click", (event) => event.stopPropagation());
