@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.274",
+      "version": "1.275",
       "date_display": "12/7/2026",
+      "description": "Address Book PDF adds Calendar with Before TOC or After Index, matches Workers list layout to Single Editor, accepts PDF cover pictures, and remembers Calendar when you print."
+    },
+    {
+      "date_display": "12/7/2026",
+      "version": "1.274",
       "description": "The main menu now shows which page is open with a light chip and green underline, without using bold text."
     },
     {
