@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.272",
+      "version": "1.273",
+      "date_display": "12/7/2026",
+      "description": "A phone edit now reaches Share recipients and the desktop contact list. The phone shows its contact count and picks up Google contacts it was missing."
+    },
+    {
       "date_display": "12/2/2026",
+      "version": "1.272",
       "description": "Meeting-home and elder print codes now stay on every editor copy. Google cards that lost the 1 get it back from Drive, and phones read those codes on import."
     },
     {
