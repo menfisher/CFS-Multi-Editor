@@ -4,8 +4,8 @@
 <head>
   <meta charset="utf-8">
   {% include "includes/mobile_head.html" %}
-  <title>Contacts</title>
-  <link rel="stylesheet" href="/static/css/mobile.css?v=48">
+  <title>Contacts - {{ contacts|length }}</title>
+  <link rel="stylesheet" href="/static/css/mobile.css?v=49">
 </head>
 <body class="mobile-shell">
   {% include "includes/mobile_busy_modal.html" %}
@@ -15,7 +15,7 @@
 
   <header class="mobile-header mobile-list-header">
     <div class="mobile-list-title-row">
-      <h1>Contacts</h1>
+      <h1>Contacts - {{ contacts|length }}</h1>
       <a class="mobile-clear-filters{% if not filters_active %} is-disabled{% endif %}" href="/m/contacts/"{% if not filters_active %} aria-disabled="true" tabindex="-1"{% endif %}>Clear</a>
     </div>
     <p class="mobile-subtitle">{{ owner_email }}</p>
