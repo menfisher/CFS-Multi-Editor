@@ -2,8 +2,13 @@
   "format": "contactsfreeshare.published_revisions.v1",
   "revisions": [
     {
-      "version": "1.273",
+      "version": "1.274",
       "date_display": "12/7/2026",
+      "description": "The main menu now shows which page is open with a light chip and green underline, without using bold text."
+    },
+    {
+      "date_display": "12/7/2026",
+      "version": "1.273",
       "description": "A phone edit now reaches Share recipients and the desktop contact list. The phone shows its contact count and picks up Google contacts it was missing."
     },
     {
